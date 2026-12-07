@@ -27,26 +27,42 @@ final class LLMTranslator: TranslatorProtocol {
          baseURL: String? = nil) throws {
 
         let resolvedKey = apiKey
-            ?? ProcessInfo.processInfo.environment["DEEPSEEK_API_KEY"]
-            ?? ProcessInfo.processInfo.environment["LLM_API_KEY"]
-            ?? ProcessInfo.processInfo.environment["DASHSCOPE_API_KEY"]
+            ?? ConfigStore.shared.resolvedValue(for: .llmKey)
+            ?? ConfigStore.shared.resolvedValue(for: .deepseekKey)
+            ?? ConfigStore.shared.resolvedValue(for: .dashscopeKey)
         guard let key = resolvedKey, !key.isEmpty else {
-            throw RuntimeError("未设置 API Key。请设置环境变量 DEEPSEEK_API_KEY、LLM_API_KEY 或 DASHSCOPE_API_KEY")
+            throw RuntimeError("未设置 API Key。请在偏好设置中填写，或设置环境变量 LLM_API_KEY / DEEPSEEK_API_KEY / DASHSCOPE_API_KEY")
         }
 
         self.source = source
         self.target = target
-        self.model = Self.resolveConfigValue(model, envKey: "LLM_MODEL", fallback: Self.defaultModel)
+        self.model = Self.resolveConfigValue(model, configKey: .llmModel, fallback: Self.defaultModel)
         self.baseURL = Self.normalizeBaseURL(
-            Self.resolveConfigValue(baseURL, envKey: "LLM_BASE_URL", fallback: Self.defaultBaseURL)
+            Self.resolveConfigValue(baseURL, configKey: .llmBaseURL, fallback: Self.defaultBaseURL)
         )
         self.apiKey = key
     }
 
-    private static func resolveConfigValue(_ explicit: String?, envKey: String, fallback: String) -> String {
-        let value = explicit ?? ProcessInfo.processInfo.environment[envKey]
+    private static func resolveConfigValue(_ explicit: String?, configKey: ConfigStore.Key, fallback: String) -> String {
+        let value = explicit ?? ConfigStore.shared.resolvedValue(for: configKey)
         let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    /// 供偏好设置「测试连接」调用：发一次极轻量的翻译请求验证 API Key、模型与 Base URL 是否可用。
+    static func testConnection(apiKey: String, model: String?, baseURL: String?) async throws {
+        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else {
+            throw RuntimeError("请先填写翻译 API Key")
+        }
+        let translator = try LLMTranslator(
+            source: "en",
+            target: "zh-CN",
+            apiKey: trimmedKey,
+            model: model,
+            baseURL: baseURL
+        )
+        _ = try await translator.translate("OK")
     }
 
     private static func normalizeBaseURL(_ value: String) -> String {

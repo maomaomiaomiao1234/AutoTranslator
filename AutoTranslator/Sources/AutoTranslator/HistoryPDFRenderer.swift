@@ -36,22 +36,120 @@ enum HistoryPDFRenderer {
         static let hairline = NSColor(srgbRed: 87 / 255, green: 71 / 255, blue: 58 / 255, alpha: 0.2)
     }
 
+    private struct PreparedEntryBlocks {
+        let header: NSAttributedString
+        let source: NSAttributedString
+        let translated: NSAttributedString
+    }
+
     // MARK: - 入口
 
     static func render(entries: [TranslationHistoryEntry],
                        context: HistoryExportContext) throws -> Data {
-        // 页脚要写「共 N 页」，先完整排版一遍拿总页数，再正式绘制。
-        let pageCount = try renderPass(entries: entries, context: context, totalPages: nil).pageCount
-        return try renderPass(entries: entries, context: context, totalPages: pageCount).data
+        let headerText = documentHeader(entryCount: entries.count, context: context)
+        let dateFormatter = HistoryExportRenderer.makeDateFormatter()
+        let preparedEntries = entries.enumerated().map { offset, entry in
+            PreparedEntryBlocks(
+                header: entryHeader(index: offset + 1, entry: entry, formatter: dateFormatter),
+                source: textBlock(label: "原文", text: entry.sourceText),
+                translated: textBlock(label: entry.kind == .translation ? "译文" : "释义", text: entry.translatedText)
+            )
+        }
+        // 第一遍仅做排版测算以取得总页数（跳过 PDF 绘图与字形光栅化）；第二遍正式绘制。
+        let pageCount = try countPages(documentHeader: headerText, entries: preparedEntries)
+        return try renderPDF(documentHeader: headerText, entries: preparedEntries, totalPages: pageCount)
     }
 
     // MARK: - 排版与绘制
 
-    private static func renderPass(
-        entries: [TranslationHistoryEntry],
-        context: HistoryExportContext,
-        totalPages: Int?
-    ) throws -> (data: Data, pageCount: Int) {
+    private static func countPages(
+        documentHeader: NSAttributedString,
+        entries: [PreparedEntryBlocks]
+    ) throws -> Int {
+        let contentBottom = Layout.pageSize.height - Layout.margin.bottom
+        var pageNumber = 1
+        var cursorY: CGFloat = Layout.margin.top
+
+        func beginPage() {
+            pageNumber += 1
+            cursorY = Layout.margin.top
+        }
+
+        func measureBlock(_ text: NSAttributedString, spacingBefore: CGFloat) throws {
+            let storage = NSTextStorage(attributedString: text)
+            let layoutManager = NSLayoutManager()
+            layoutManager.usesFontLeading = true
+            storage.addLayoutManager(layoutManager)
+
+            var spacing = spacingBefore
+            while true {
+                if contentBottom - cursorY - spacing < 16 {
+                    beginPage()
+                    spacing = 0
+                }
+                cursorY += spacing
+                spacing = 0
+
+                let container = NSTextContainer(size: CGSize(
+                    width: Layout.contentWidth,
+                    height: contentBottom - cursorY
+                ))
+                container.lineFragmentPadding = 0
+                layoutManager.addTextContainer(container)
+
+                let glyphRange = layoutManager.glyphRange(for: container)
+                if glyphRange.length == 0 {
+                    guard cursorY > Layout.margin.top + 0.5 else {
+                        throw HistoryExportError.pdfRenderingFailed
+                    }
+                    beginPage()
+                    continue
+                }
+
+                cursorY += ceil(layoutManager.usedRect(for: container).height)
+                if NSMaxRange(glyphRange) >= layoutManager.numberOfGlyphs {
+                    return
+                }
+                beginPage()
+            }
+        }
+
+        try measureBlock(documentHeader, spacingBefore: 0)
+        cursorY += 12 + 22
+
+        if entries.isEmpty {
+            try measureBlock(
+                NSAttributedString(string: "没有可导出的记录。", attributes: [
+                    .font: font(11.5, .regular),
+                    .foregroundColor: Ink.secondary,
+                ]),
+                spacingBefore: 0
+            )
+        }
+
+        for (offset, entry) in entries.enumerated() {
+            if offset > 0 {
+                if contentBottom - cursorY < Layout.entrySpacing + Layout.entryKeepTogether {
+                    beginPage()
+                } else {
+                    cursorY += Layout.entrySpacing
+                }
+            } else if contentBottom - cursorY < Layout.entryKeepTogether {
+                beginPage()
+            }
+            try measureBlock(entry.header, spacingBefore: 0)
+            try measureBlock(entry.source, spacingBefore: Layout.blockSpacing)
+            try measureBlock(entry.translated, spacingBefore: Layout.blockSpacing)
+        }
+
+        return pageNumber
+    }
+
+    private static func renderPDF(
+        documentHeader: NSAttributedString,
+        entries: [PreparedEntryBlocks],
+        totalPages: Int
+    ) throws -> Data {
         let output = NSMutableData()
         var mediaBox = CGRect(origin: .zero, size: Layout.pageSize)
         let documentInfo: [CFString: Any] = [
@@ -89,7 +187,7 @@ enum HistoryPDFRenderer {
             NSAttributedString(string: "AutoTranslator", attributes: attributes)
                 .draw(at: CGPoint(x: Layout.margin.left, y: Layout.footerTextY))
 
-            let pageText = totalPages.map { "第 \(pageNumber) 页 · 共 \($0) 页" } ?? "第 \(pageNumber) 页"
+            let pageText = "第 \(pageNumber) 页 · 共 \(totalPages) 页"
             let pageLabel = NSAttributedString(string: pageText, attributes: attributes)
             pageLabel.draw(at: CGPoint(
                 x: Layout.pageSize.width - Layout.margin.right - pageLabel.size().width,
@@ -116,7 +214,6 @@ enum HistoryPDFRenderer {
             }
             pageNumber += 1
             pdf.beginPDFPage(nil)
-            // 坐标系翻转为自上而下，AppKit 文本绘制走 flipped 图形上下文。
             pdf.saveGState()
             pdf.translateBy(x: 0, y: Layout.pageSize.height)
             pdf.scaleBy(x: 1, y: -1)
@@ -128,7 +225,6 @@ enum HistoryPDFRenderer {
             }
         }
 
-        /// 绘制一个文本块；放不下时按行断到后续页。块前间距在换页后不再重复。
         func drawBlock(_ text: NSAttributedString, spacingBefore: CGFloat) throws {
             let storage = NSTextStorage(attributedString: text)
             let layoutManager = NSLayoutManager()
@@ -153,7 +249,6 @@ enum HistoryPDFRenderer {
 
                 let glyphRange = layoutManager.glyphRange(for: container)
                 if glyphRange.length == 0 {
-                    // 整页高度都排不下一行时视为渲染异常，避免死循环。
                     guard cursorY > Layout.margin.top + 0.5 else {
                         throw HistoryExportError.pdfRenderingFailed
                     }
@@ -176,7 +271,7 @@ enum HistoryPDFRenderer {
 
         beginPage()
 
-        try drawBlock(documentHeader(entryCount: entries.count, context: context), spacingBefore: 0)
+        try drawBlock(documentHeader, spacingBefore: 0)
         cursorY += 12
         drawHairline(atY: cursorY)
         pdf.setFillColor(Ink.accent.cgColor)
@@ -193,7 +288,6 @@ enum HistoryPDFRenderer {
             )
         }
 
-        let dateFormatter = HistoryExportRenderer.makeDateFormatter()
         for (offset, entry) in entries.enumerated() {
             if offset > 0 {
                 if contentBottom - cursorY < Layout.entrySpacing + Layout.entryKeepTogether {
@@ -207,24 +301,15 @@ enum HistoryPDFRenderer {
                 beginPage()
             }
 
-            try drawBlock(
-                entryHeader(index: offset + 1, entry: entry, formatter: dateFormatter),
-                spacingBefore: 0
-            )
-            try drawBlock(
-                textBlock(label: "原文", text: entry.sourceText),
-                spacingBefore: Layout.blockSpacing
-            )
-            try drawBlock(
-                textBlock(label: entry.kind == .translation ? "译文" : "释义", text: entry.translatedText),
-                spacingBefore: Layout.blockSpacing
-            )
+            try drawBlock(entry.header, spacingBefore: 0)
+            try drawBlock(entry.source, spacingBefore: Layout.blockSpacing)
+            try drawBlock(entry.translated, spacingBefore: Layout.blockSpacing)
         }
 
         pdf.restoreGState()
         pdf.endPDFPage()
         pdf.closePDF()
-        return (output as Data, pageNumber)
+        return output as Data
     }
 
     // MARK: - 文本块构造

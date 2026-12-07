@@ -24,11 +24,12 @@ private final class SelectionEventRecorder: MouseMonitorDelegate {
 @MainActor
 struct MouseMonitorReliabilityTests {
     private func event(_ type: CGEventType, x: CGFloat, y: CGFloat = 200,
-                       clickCount: Int64 = 1) throws -> CGEvent {
+                       clickCount: Int64 = 1, flags: CGEventFlags = []) throws -> CGEvent {
         let event = try #require(CGEvent(mouseEventSource: nil, mouseType: type,
                                         mouseCursorPosition: CGPoint(x: x, y: y),
                                         mouseButton: .left))
         event.setIntegerValueField(.mouseEventClickState, value: clickCount)
+        event.flags = flags
         return event
     }
 
@@ -112,6 +113,47 @@ struct MouseMonitorReliabilityTests {
         monitor.handleEvent(type: .leftMouseUp, event: try event(.leftMouseUp, x: 102))
         try await Task.sleep(for: .milliseconds(200))
         #expect(recorder.clipboardPermissions == [false])
+    }
+
+    @Test
+    func optionTriggerModeRequiresOptionModifier() async throws {
+        let monitor = MouseMonitor()
+        monitor.triggerMode = .optionKey
+        let recorder = SelectionEventRecorder()
+        monitor.delegate = recorder
+
+        monitor.handleEvent(type: .leftMouseDown, event: try event(.leftMouseDown, x: 100))
+        monitor.handleEvent(type: .leftMouseUp, event: try event(.leftMouseUp, x: 180))
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(recorder.clipboardPermissions.isEmpty)
+
+        monitor.handleEvent(type: .leftMouseDown, event: try event(.leftMouseDown, x: 100, flags: .maskAlternate))
+        monitor.handleEvent(type: .leftMouseUp, event: try event(.leftMouseUp, x: 180, flags: .maskAlternate))
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(recorder.clipboardPermissions == [true])
+    }
+
+    @Test
+    func hotkeyOnlyTriggerModeSuppressesMouseSelections() async throws {
+        let monitor = MouseMonitor()
+        monitor.triggerMode = .hotkeyOnly
+        let recorder = SelectionEventRecorder()
+        monitor.delegate = recorder
+
+        monitor.handleEvent(type: .leftMouseDown, event: try event(.leftMouseDown, x: 100))
+        monitor.handleEvent(type: .leftMouseUp, event: try event(.leftMouseUp, x: 180))
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(recorder.clipboardPermissions.isEmpty)
+    }
+}
+
+struct IgnoredBundleIDsCodecTests {
+    @Test
+    func parsesDeduplicatesAndEncodesBundleIDs() {
+        let parsed = IgnoredBundleIDsCodec.parse(" com.microsoft.VSCode , com.apple.dt.Xcode\ncom.microsoft.vscode ;\n ")
+        #expect(parsed == ["com.microsoft.VSCode", "com.apple.dt.Xcode"])
+        #expect(IgnoredBundleIDsCodec.encode(parsed) == "com.microsoft.VSCode,com.apple.dt.Xcode")
+        #expect(IgnoredBundleIDsCodec.encode(["", "  "]) == nil)
     }
 }
 

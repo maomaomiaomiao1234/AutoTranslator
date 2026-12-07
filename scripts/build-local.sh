@@ -1,5 +1,6 @@
 #!/bin/sh
-# Build a locally runnable, ad-hoc-signed macOS app.
+# Build, ad-hoc sign, and install a single local macOS app to /Applications/AutoTranslator.app.
+# Cleans temporary DerivedData and legacy dist/ bundles so macOS never keeps duplicate apps.
 # Usage: sh scripts/build-local.sh
 
 set -eu
@@ -9,9 +10,11 @@ PROJECT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 PROJECT_FILE="$PROJECT_DIR/AutoTranslator.xcodeproj"
 SCHEME="AutoTranslator"
 BUILD_DIR="${BUILD_DIR:-/private/tmp/AutoTranslatorDerivedData}"
-DIST_DIR="$PROJECT_DIR/dist"
-OUTPUT_APP="$DIST_DIR/AutoTranslator-local.app"
-STAGING_APP="$DIST_DIR/.AutoTranslator-local.app.$$"
+INSTALL_DIR="${INSTALL_DIR:-/Applications}"
+OUTPUT_APP="${OUTPUT_APP:-$INSTALL_DIR/$SCHEME.app}"
+STAGING_APP="$INSTALL_DIR/.$SCHEME.app.$$"
+LEGACY_DIST_APP="$PROJECT_DIR/dist/AutoTranslator-local.app"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
 
 if [ -n "${DEVELOPER_DIR:-}" ]; then
     SELECTED_DEVELOPER_DIR="$DEVELOPER_DIR"
@@ -38,12 +41,19 @@ if [ ! -d "$PROJECT_FILE" ]; then
     exit 1
 fi
 
+unregister_app() {
+    if [ -x "$LSREGISTER" ] && [ -e "$1" ]; then
+        "$LSREGISTER" -u "$1" >/dev/null 2>&1 || true
+    fi
+}
+
 cleanup() {
     [ -z "${STAGING_APP:-}" ] || [ ! -e "$STAGING_APP" ] || /bin/rm -rf "$STAGING_APP"
 }
 trap cleanup 0 HUP INT TERM
 
-mkdir -p "$DIST_DIR"
+# Quit running instance cleanly before replacing the installed bundle.
+/usr/bin/pkill -x "$SCHEME" >/dev/null 2>&1 || true
 
 echo "Building $SCHEME (Release) with $SELECTED_DEVELOPER_DIR..."
 cd "$PROJECT_DIR"
@@ -60,15 +70,24 @@ if [ ! -d "$BUILT_APP" ]; then
     exit 1
 fi
 
-echo "Packaging $OUTPUT_APP..."
+echo "Packaging and installing $OUTPUT_APP..."
 /usr/bin/ditto "$BUILT_APP" "$STAGING_APP"
 /usr/bin/codesign --force --deep --sign - "$STAGING_APP"
 /usr/bin/codesign --verify --deep --strict --verbose=2 "$STAGING_APP"
 
-# Replace only the previous app produced by this script; source files are untouched.
+# Replace previous installed app atomically.
 /bin/rm -rf "$OUTPUT_APP"
 /bin/mv "$STAGING_APP" "$OUTPUT_APP"
 STAGING_APP=""
 
-echo "Build complete: $OUTPUT_APP"
+# Unregister and delete all extra build copies so only one AutoTranslator exists on the system.
+unregister_app "$BUILT_APP"
+unregister_app "$LEGACY_DIST_APP"
+/bin/rm -rf "$LEGACY_DIST_APP" "$BUILD_DIR"
+
+if [ -x "$LSREGISTER" ]; then
+    "$LSREGISTER" -f "$OUTPUT_APP" >/dev/null 2>&1 || true
+fi
+
+echo "Installed: $OUTPUT_APP (all extra build copies cleaned)"
 echo "Open it with: open \"$OUTPUT_APP\""

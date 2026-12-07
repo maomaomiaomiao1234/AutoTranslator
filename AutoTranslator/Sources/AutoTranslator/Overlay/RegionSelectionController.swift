@@ -139,17 +139,24 @@ private final class SelectionOverlayView: NSView {
         )
     }
 
+    private func clampedToBounds(_ point: NSPoint) -> NSPoint {
+        NSPoint(
+            x: max(bounds.minX, min(bounds.maxX, point.x)),
+            y: max(bounds.minY, min(bounds.maxY, point.y))
+        )
+    }
+
     // MARK: 交互
 
     override func mouseDown(with event: NSEvent) {
-        dragStart = convert(event.locationInWindow, from: nil)
+        dragStart = clampedToBounds(convert(event.locationInWindow, from: nil))
         dragCurrent = dragStart
         needsDisplay = true
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard dragStart != nil else { return }
-        dragCurrent = convert(event.locationInWindow, from: nil)
+        dragCurrent = clampedToBounds(convert(event.locationInWindow, from: nil))
         needsDisplay = true
     }
 
@@ -167,8 +174,12 @@ private final class SelectionOverlayView: NSView {
             controller?.finish(with: nil)
             return
         }
-        // contentView 铺满 borderless 窗口：视图坐标 == 窗口坐标。
-        let screenRect = window.convertToScreen(rect).integral
+        // contentView 铺满 borderless 窗口：视图坐标 == 窗口坐标，再与屏幕边界求交防越界拉伸。
+        let screenRect = window.convertToScreen(rect).intersection(window.frame).integral
+        guard screenRect.width >= 8, screenRect.height >= 8 else {
+            controller?.finish(with: nil)
+            return
+        }
         controller?.finish(with: screenRect)
     }
 

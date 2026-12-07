@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct ProcessRunResult {
@@ -195,7 +196,14 @@ nonisolated private final class ProcessRunState: @unchecked Sendable {
         lock.unlock()
 
         if let process, process.isRunning {
+            let pid = process.processIdentifier
             process.terminate()
+            // 若子进程忽略 SIGTERM 卡死，2.5 秒后升级 SIGKILL，防止永久泄漏读管道与等待线程。
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.5) {
+                if process.isRunning, pid > 0 {
+                    kill(pid, SIGKILL)
+                }
+            }
         }
         continuation?.resume(throwing: error)
     }

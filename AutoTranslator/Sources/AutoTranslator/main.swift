@@ -94,21 +94,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     let controller: AppController
     let statusBar: StatusBarController
-    let preferences: PreferencesWindowController
-    let history: HistoryWindowController
+    lazy var preferences: PreferencesWindowController = {
+        let controller = PreferencesWindowController()
+        controller.prefDelegate = self
+        return controller
+    }()
+    lazy var history: HistoryWindowController = {
+        HistoryWindowController(
+            store: TranslationHistoryStore.shared,
+            onSpeakText: { [weak self] text, languageHint in
+                self?.controller.speakExternalText(text, languageHint: languageHint)
+            },
+            onOpenInFloatingWindow: { [weak self] sourceText in
+                self?.controller.openInFloatingWindow(sourceText: sourceText)
+            }
+        )
+    }()
     let globalHotKeys: GlobalHotKeyManager
     let accessibilityPermission: AccessibilityPermissionCoordinator
 
     override init() {
         controller = AppController()
         statusBar = StatusBarController()
-        preferences = PreferencesWindowController()
-        history = HistoryWindowController(store: TranslationHistoryStore.shared)
         globalHotKeys = GlobalHotKeyManager()
         accessibilityPermission = AccessibilityPermissionCoordinator()
         super.init()
         statusBar.delegate = self
-        preferences.prefDelegate = self
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -122,7 +133,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let grantedAtLaunch = AXIsProcessTrusted()
         accessibilityPermission.onGranted = { [weak self] in
             guard let self else { return }
-            self.controller.start()
+            if !self.controller.isMonitoringPaused {
+                self.controller.start()
+            }
             self.statusBar.refresh()
             if !grantedAtLaunch {
                 NotificationManager.shared.post(
@@ -150,11 +163,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func configureGlobalHotKeys() {
         globalHotKeys.onToggleMonitoring = { [weak self] in
             DispatchQueue.main.async {
-                self?.controller.toggleMonitoring()
-                self?.statusBar.refresh()
+                guard let self, self.accessibilityPermission.isGranted else { return }
+                self.controller.toggleMonitoring()
+                self.statusBar.refresh()
             }
         }
-        globalHotKeys.start()
+        globalHotKeys.onTranslateSelection = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.accessibilityPermission.isGranted else { return }
+                self.controller.translateCurrentSelectionByHotkey()
+            }
+        }
+        globalHotKeys.onManualInput = { [weak self] in
+            DispatchQueue.main.async {
+                self?.controller.presentManualInput()
+            }
+        }
+        globalHotKeys.onScreenshotTranslation = { [weak self] in
+            DispatchQueue.main.async {
+                self?.controller.startScreenshotTranslation()
+            }
+        }
+        globalHotKeys.onOverlayTranslation = { [weak self] in
+            DispatchQueue.main.async {
+                self?.controller.startOverlayTranslation()
+            }
+        }
+        applyGlobalHotKeysPreference()
+    }
+
+    private func applyGlobalHotKeysPreference(explicitEnabled: Bool? = nil) {
+        let enabled: Bool
+        if let explicitEnabled {
+            enabled = explicitEnabled
+        } else {
+            let raw = ConfigStore.shared.resolvedValue(for: .globalHotKeysEnabled)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased() ?? ""
+            enabled = raw.isEmpty || !["0", "false", "no", "off"].contains(raw)
+        }
+        if enabled {
+            globalHotKeys.start()
+            if !globalHotKeys.failedShortcuts.isEmpty {
+                NotificationManager.shared.post(
+                    title: "部分全局快捷键注册失败",
+                    body: "快捷键 \(globalHotKeys.failedShortcuts.joined(separator: "、")) 可能已被其他应用占用。"
+                )
+            }
+        } else {
+            globalHotKeys.stop()
+        }
     }
 
     private func configureMainMenu() {
@@ -210,9 +268,23 @@ extension AppDelegate: StatusBarControllerDelegate {
     var isMonitoringPaused: Bool { controller.isMonitoringPaused }
     var currentTheme: Theme { controller.currentTheme }
     var isAccessibilityGranted: Bool { accessibilityPermission.isGranted }
+    var frontmostExternalApp: (bundleID: String, name: String)? { controller.frontmostExternalApp }
+
+    func isUserIgnoredApp(bundleID: String) -> Bool {
+        controller.isUserIgnoredApp(bundleID: bundleID)
+    }
 
     func statusBarRequestedManualTranslation() {
         controller.presentManualInput()
+    }
+
+    func statusBarRequestedTranslateSelection() {
+        controller.translateCurrentSelectionByHotkey()
+    }
+
+    func statusBarRequestedToggleIgnoreApp(bundleID: String, name: String) {
+        controller.toggleIgnoreApp(bundleID: bundleID, name: name)
+        statusBar.refresh()
     }
 
     func statusBarRequestedOpenAccessibilitySettings() {
@@ -266,12 +338,14 @@ extension AppDelegate: PreferencesWindowControllerDelegate {
         srcLang: String,
         destLang: String,
         theme: Theme,
-        floatingWindowMode: FloatingWindowMode
+        floatingWindowMode: FloatingWindowMode,
+        globalHotKeysEnabled: Bool
     ) {
         controller.reloadFromConfig()
         controller.setLanguages(source: srcLang, target: destLang)
         controller.setTheme(theme)
         controller.setFloatingWindowMode(floatingWindowMode)
+        applyGlobalHotKeysPreference(explicitEnabled: globalHotKeysEnabled)
         statusBar.refresh()
         NotificationManager.shared.post(
             title: "偏好设置已保存",
@@ -283,6 +357,8 @@ extension AppDelegate: PreferencesWindowControllerDelegate {
     func preferencesCurrentDestLang() -> String { controller.currentDestLang }
     func preferencesCurrentTheme() -> Theme { controller.currentTheme }
     func preferencesCurrentFloatingWindowMode() -> FloatingWindowMode { controller.currentFloatingWindowMode }
+    func preferencesCurrentTriggerMode() -> SelectionTriggerMode { controller.selectionTriggerMode }
+    func preferencesCurrentIgnoredBundleIDs() -> [String] { controller.userIgnoredBundleIDs }
 }
 
 // MARK: - Entry Point

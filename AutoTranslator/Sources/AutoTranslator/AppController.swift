@@ -4,12 +4,6 @@ import CoreGraphics
 import ApplicationServices
 import ImageIO
 
-private actor SelectionFocusLookupGate {
-    func perform(_ operation: @Sendable () -> Bool) -> Bool {
-        operation()
-    }
-}
-
 final class AppController: NSObject {
     private enum TranslationMode {
         case translation
@@ -58,7 +52,6 @@ final class AppController: NSObject {
     private let window: FloatingWindow
     private let textSelector = TextSelector()
     private let mouseMonitor = MouseMonitor()
-    private let selectionFocusLookupGate = SelectionFocusLookupGate()
     private let ocrService = OCRService()
     private let speechService = SpeechService()
 
@@ -69,8 +62,10 @@ final class AppController: NSObject {
     private var speechTask: Task<Void, Never>?
     private var speechStatusResetTask: Task<Void, Never>?
     private var speechGeneration = 0
+    private var activeSpeechTarget: SpeechTarget?
     private var currentHistoryEntryID: UUID?
     private var historyObservation: AnyCancellable?
+    private var workspaceActivationObserver: NSObjectProtocol?
 
     // MARK: 贴图翻译状态
 
@@ -81,7 +76,8 @@ final class AppController: NSObject {
     private struct OverlayContext {
         let blocks: [TextBlock]
         let styles: [PatchStyle]
-        let scale: CGFloat
+        let scaleX: CGFloat
+        let scaleY: CGFloat
         let sourceLanguage: String
         let targetLanguage: String
         let backend: String
@@ -95,10 +91,14 @@ final class AppController: NSObject {
     private(set) var isMonitoringPaused = false
     private(set) var currentTheme: Theme = .default
     private(set) var currentFloatingWindowMode: FloatingWindowMode = .standard
+    private(set) var selectionTriggerMode: SelectionTriggerMode = .auto
+    private(set) var userIgnoredBundleIDs: [String] = []
+    private var userIgnoredBundleIDSet: Set<String> = []
+    private var lastExternalApp: (bundleID: String, name: String)?
 
     var currentBackend: String { translatorBackend }
 
-    private static let ignoredSelectionBundleIdentifiers: Set<String> = [
+    private static let builtInIgnoredSelectionBundleIdentifiers: Set<String> = [
         // Finder 同时承载桌面和文件列表。它会把被选中的文件/文件夹名称暴露为
         // AXSelectedText；这不是用户划选的正文。跳过整个鼠标序列也能避免在
         // 拖拽选择文件时触发 TextSelector 的模拟 ⌘C 回退。
@@ -112,17 +112,22 @@ final class AppController: NSObject {
     // MARK: - Init
 
     override init() {
-        translatorBackend = ProcessInfo.processInfo.environment["TRANSLATOR_BACKEND"] ?? "llm"
+        let savedBackend = ConfigStore.shared.resolvedValue(for: .backend) ?? "llm"
+        translatorBackend = TranslationBackend.isValid(savedBackend) ? savedBackend : "llm"
         // 恢复保存的语言偏好（如不合法则使用默认值）
-        let savedSrc = ConfigStore.shared.get(.srcLang)
-        let savedDest = ConfigStore.shared.get(.destLang)
+        let savedSrc = ConfigStore.shared.resolvedValue(for: .srcLang)
+        let savedDest = ConfigStore.shared.resolvedValue(for: .destLang)
         if let savedSrc, Languages.nameByCode[savedSrc] != nil {
             srcLang = savedSrc
         }
         if let savedDest, Languages.nameByCode[savedDest] != nil, savedDest != "auto" {
             destLang = savedDest
         }
-        currentFloatingWindowMode = FloatingWindowMode.from(rawValue: ConfigStore.shared.get(.floatingWindowMode))
+        currentFloatingWindowMode = FloatingWindowMode.from(rawValue: ConfigStore.shared.resolvedValue(for: .floatingWindowMode))
+        selectionTriggerMode = SelectionTriggerMode.from(rawValue: ConfigStore.shared.resolvedValue(for: .selectionTriggerMode))
+        let parsedIgnored = IgnoredBundleIDsCodec.parse(ConfigStore.shared.resolvedValue(for: .ignoredBundleIDs))
+        userIgnoredBundleIDs = parsedIgnored
+        userIgnoredBundleIDSet = Set(parsedIgnored.map { $0.lowercased() })
         window = FloatingWindow()
 
         super.init()
@@ -133,8 +138,27 @@ final class AppController: NSObject {
         window.setBackendLabel(translatorBackend)
         window.setWindowMode(currentFloatingWindowMode)
         mouseMonitor.delegate = self
+        mouseMonitor.triggerMode = selectionTriggerMode
         mouseMonitor.shouldIgnoreMouseSequenceStartingAt = { [weak self] point in
             self?.shouldIgnoreSelectionSequence(startingAt: point) ?? false
+        }
+        workspaceActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  let bundleID = app.bundleIdentifier,
+                  bundleID != Bundle.main.bundleIdentifier else { return }
+            let name = app.localizedName ?? bundleID
+            Task { @MainActor [weak self] in
+                self?.lastExternalApp = (bundleID, name)
+            }
+        }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           let bundleID = front.bundleIdentifier,
+           bundleID != Bundle.main.bundleIdentifier {
+            lastExternalApp = (bundleID, front.localizedName ?? bundleID)
         }
         historyObservation = TranslationHistoryStore.shared.$revision.sink { [weak self] _ in
             guard let self, let id = self.currentHistoryEntryID else { return }
@@ -148,7 +172,13 @@ final class AppController: NSObject {
 
         // 恢复保存的主题（必须在 NSApp 创建之后才有效，此处只是记录；
         // 实际应用由 start() 调用，那时 NSApplication.shared 已就绪）
-        currentTheme = Theme.from(rawValue: ConfigStore.shared.get(.theme))
+        currentTheme = Theme.from(rawValue: ConfigStore.shared.resolvedValue(for: .theme))
+    }
+
+    deinit {
+        if let observer = workspaceActivationObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
     }
 
     // MARK: - Start / Stop
@@ -344,7 +374,8 @@ final class AppController: NSObject {
                     return
                 }
 
-                let scale = CGFloat(capture.width) / max(rect.width, 1)
+                let scaleX = CGFloat(capture.width) / max(rect.width, 1)
+                let scaleY = CGFloat(capture.height) / max(rect.height, 1)
                 let joinedSource = blocks.map(\.text).joined(separator: "\n")
                 let backend = self.translatorBackend
                 let sourceLanguage = self.srcLang
@@ -372,10 +403,10 @@ final class AppController: NSObject {
                 let skeletons = zip(blocks, styles).map { block, style in
                     (
                         ptRect: CGRect(
-                            x: block.pxRect.minX / scale,
-                            y: block.pxRect.minY / scale,
-                            width: block.pxRect.width / scale,
-                            height: block.pxRect.height / scale
+                            x: block.pxRect.minX / scaleX,
+                            y: block.pxRect.minY / scaleY,
+                            width: block.pxRect.width / scaleX,
+                            height: block.pxRect.height / scaleY
                         ),
                         style: style
                     )
@@ -385,7 +416,8 @@ final class AppController: NSObject {
                 let context = OverlayContext(
                     blocks: blocks,
                     styles: styles,
-                    scale: scale,
+                    scaleX: scaleX,
+                    scaleY: scaleY,
                     sourceLanguage: sourceLanguage,
                     targetLanguage: targetLanguage,
                     backend: backend
@@ -492,7 +524,8 @@ final class AppController: NSObject {
                         block: block,
                         translatedText: result,
                         style: context.styles[index],
-                        scale: context.scale
+                        scaleX: context.scaleX,
+                        scaleY: context.scaleY
                     )
                     overlay.revealBlock(index, layout: layout)
                     translated.append((index, result))
@@ -549,6 +582,94 @@ final class AppController: NSObject {
         window.presentForManualInput()
     }
 
+    /// 由全局快捷键（⌃⌥T）或菜单项触发：忽略触发模式和暂停状态，立即读取当前前台应用的选中文本并翻译。
+    @MainActor
+    func translateCurrentSelectionByHotkey() {
+        let previousTask = selectionTask
+        previousTask?.cancel()
+        let clipboardFallbackPermitted = Self.isClipboardFallbackEnabled()
+        selectionTask = Task { @MainActor [weak self] in
+            await previousTask?.value
+            guard !Task.isCancelled, let self else { return }
+            guard !NSApp.isActive else { return }
+            let text = await self.textSelector.getSelectedText(
+                allowClipboardFallback: clipboardFallbackPermitted,
+                allowDeepAccessibilitySearch: true,
+                selectionPoint: nil,
+                skipIfFocusedElementIsTextInput: false
+            )
+            guard !Task.isCancelled else { return }
+            guard let text, !text.isEmpty else {
+                NotificationManager.shared.post(
+                    title: "未获取到选中文本",
+                    body: "请先选中一段文字再按 \(GlobalHotKeyManager.translateSelectionShortcutLabel)。"
+                )
+                return
+            }
+            self.lastText = text
+            let mode = Self.translationMode(for: text)
+            self.lastTranslationMode = mode
+            self.window.show(srcText: text, destText: nil, presentation: mode.floatingPresentation)
+            self.dispatchTranslate(text, mode: mode)
+        }
+    }
+
+    /// 供历史详情页调用：朗读任意指定文本。
+    func speakExternalText(_ text: String, languageHint: String) {
+        playPronunciation(for: text, languageHint: languageHint, target: .source, isAutomatic: false)
+    }
+
+    /// 供历史详情页调用：在浮窗中打开并重新翻译指定原文。
+    func openInFloatingWindow(sourceText: String) {
+        translateText(sourceText)
+    }
+
+    /// 返回当前外部前台应用（供菜单栏提供「在 <App> 中暂停划词」快捷项）。
+    var frontmostExternalApp: (bundleID: String, name: String)? {
+        if let front = NSWorkspace.shared.frontmostApplication,
+           let bundleID = front.bundleIdentifier,
+           bundleID != Bundle.main.bundleIdentifier {
+            return (bundleID, front.localizedName ?? bundleID)
+        }
+        return lastExternalApp
+    }
+
+    func isUserIgnoredApp(bundleID: String) -> Bool {
+        userIgnoredBundleIDSet.contains(bundleID.lowercased())
+    }
+
+    func toggleIgnoreApp(bundleID: String, name: String) {
+        let lowered = bundleID.lowercased()
+        var updated = userIgnoredBundleIDs
+        let isNowIgnored: Bool
+        if let index = updated.firstIndex(where: { $0.lowercased() == lowered }) {
+            updated.remove(at: index)
+            isNowIgnored = false
+        } else {
+            updated.append(bundleID)
+            isNowIgnored = true
+        }
+        setUserIgnoredBundleIDs(updated)
+        NotificationManager.shared.post(
+            title: isNowIgnored ? "已在 \(name) 中暂停划词" : "已在 \(name) 中恢复划词",
+            body: isNowIgnored ? "可在菜单栏或偏好设置 > 取词中随时恢复。" : "现在可以在 \(name) 中正常划词翻译。"
+        )
+    }
+
+    func setSelectionTriggerMode(_ mode: SelectionTriggerMode) {
+        guard selectionTriggerMode != mode else { return }
+        selectionTriggerMode = mode
+        mouseMonitor.triggerMode = mode
+        ConfigStore.shared.update([.selectionTriggerMode: mode == .auto ? nil : mode.rawValue])
+    }
+
+    func setUserIgnoredBundleIDs(_ bundleIDs: [String]) {
+        let normalized = IgnoredBundleIDsCodec.parse(bundleIDs.joined(separator: "\n"))
+        userIgnoredBundleIDs = normalized
+        userIgnoredBundleIDSet = Set(normalized.map { $0.lowercased() })
+        ConfigStore.shared.update([.ignoredBundleIDs: IgnoredBundleIDsCodec.encode(normalized)])
+    }
+
     /// 切换到指定后端；若与当前一致则无操作。
     func setBackend(_ backend: String) {
         guard TranslationBackend.isValid(backend) else { return }
@@ -558,6 +679,7 @@ final class AppController: NSObject {
         translatorBackend = backend
         translator = createTranslator()
         window.setBackendLabel(translatorBackend)
+        ConfigStore.shared.update([.backend: translatorBackend])
         let label = TranslationBackend.displayName(translatorBackend)
         NotificationManager.shared.post(title: "翻译后端已切换", body: "当前使用：\(label)")
         retranslateLast()
@@ -566,14 +688,19 @@ final class AppController: NSObject {
     /// 偏好设置保存后调用：重新读取配置并重建翻译器。
     func reloadFromConfig() {
         ConfigStore.shared.reload()
-        ConfigStore.shared.applyToEnvironment()
-        let newBackend = ConfigStore.shared.get(.backend) ?? translatorBackend
-        let newFloatingWindowMode = FloatingWindowMode.from(rawValue: ConfigStore.shared.get(.floatingWindowMode))
+        let newBackend = ConfigStore.shared.resolvedValue(for: .backend) ?? translatorBackend
+        let newFloatingWindowMode = FloatingWindowMode.from(rawValue: ConfigStore.shared.resolvedValue(for: .floatingWindowMode))
+        let newTriggerMode = SelectionTriggerMode.from(rawValue: ConfigStore.shared.resolvedValue(for: .selectionTriggerMode))
+        let newIgnored = IgnoredBundleIDsCodec.parse(ConfigStore.shared.resolvedValue(for: .ignoredBundleIDs))
         translateTask?.cancel()
-        speechTask?.cancel()
+        stopSpeech()
         translationCache.removeAll()
-        translatorBackend = newBackend
+        translatorBackend = TranslationBackend.isValid(newBackend) ? newBackend : "llm"
         currentFloatingWindowMode = newFloatingWindowMode
+        selectionTriggerMode = newTriggerMode
+        mouseMonitor.triggerMode = newTriggerMode
+        userIgnoredBundleIDs = newIgnored
+        userIgnoredBundleIDSet = Set(newIgnored.map { $0.lowercased() })
         translator = createTranslator()
         window.setBackendLabel(translatorBackend)
         window.setWindowMode(currentFloatingWindowMode)
@@ -669,6 +796,7 @@ final class AppController: NSObject {
         translatorBackend = Self.nextBackend(after: translatorBackend)
         translator = createTranslator()
         window.setBackendLabel(translatorBackend)
+        ConfigStore.shared.update([.backend: translatorBackend])
         AppLog.debug("翻译后端切换为: \(translatorBackend)")
         retranslateLast()
     }
@@ -699,11 +827,19 @@ final class AppController: NSObject {
         if normalized.contains("llm api http 401") || normalized.contains("llm api http 403") {
             message = "大模型认证失败，请检查 API Key"
         } else if normalized.contains("tts api http 401") || normalized.contains("tts api http 403") {
-            message = "发音认证失败，请检查 API Key"
+            message = "发音认证失败，请检查 DeepSeek TTS API Key"
+        } else if normalized.contains("tts api http 402") {
+            message = "DeepSeek 账户余额不足，请检查额度"
+        } else if normalized.contains("tts api http 400") {
+            message = "文本无法合成语音或未通过安全检查"
+        } else if normalized.contains("tts api http 429") {
+            message = "发音请求过于频繁，请稍后重试"
+        } else if normalized.contains("tts api http 503") || normalized.contains("tts api http 504") {
+            message = "DeepSeek 语音服务繁忙或超时，请稍后重试"
         } else if normalized.contains("llm api http") {
             message = "大模型服务返回错误，请检查 API Key、模型或网络"
         } else if normalized.contains("tts api http") {
-            message = "发音服务返回错误，请检查 TTS 模型、Base URL 或网络"
+            message = "发音服务返回错误，请检查 Key、Endpoint 或网络"
         } else if normalized.contains("google translate http") {
             message = "Google 翻译服务返回错误，请稍后重试"
         } else if normalized.contains("timed out")
@@ -719,10 +855,16 @@ final class AppController: NSObject {
         return String(message.prefix(maxLength))
     }
 
-    private func retranslateLast() {
+    private func retranslateLast(bypassCache: Bool = false) {
+        // 若用户在浮窗原文框里修改了文本，优先以编辑框中的最新内容为准，避免覆盖回旧原文。
+        let editedSource = window.currentSourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !editedSource.isEmpty, editedSource != lastText {
+            lastText = editedSource
+            lastTranslationMode = Self.translationMode(for: editedSource)
+        }
         guard !lastText.isEmpty else { return }
         window.show(srcText: lastText, destText: nil, presentation: lastTranslationMode.floatingPresentation)
-        dispatchTranslate(lastText, mode: lastTranslationMode)
+        dispatchTranslate(lastText, mode: lastTranslationMode, bypassCache: bypassCache)
     }
 
     private func shouldIgnoreSelectionSequence(startingAt point: CGPoint) -> Bool {
@@ -756,7 +898,7 @@ final class AppController: NSObject {
         return !screen.visibleFrame.contains(nsPoint)
     }
 
-    private static func ignoredFrontmostApplicationReason() -> String? {
+    private func ignoredFrontmostApplicationReason() -> String? {
         if NSApp.isActive { return "appActive" }
         guard let app = NSWorkspace.shared.frontmostApplication,
               let bundleIdentifier = app.bundleIdentifier else {
@@ -765,68 +907,13 @@ final class AppController: NSObject {
         if bundleIdentifier == Bundle.main.bundleIdentifier {
             return "frontmostSelf bundle=\(bundleIdentifier)"
         }
-        if ignoredSelectionBundleIdentifiers.contains(bundleIdentifier) {
+        if Self.builtInIgnoredSelectionBundleIdentifiers.contains(bundleIdentifier) {
             return "ignoredBundle bundle=\(bundleIdentifier)"
         }
+        if userIgnoredBundleIDSet.contains(bundleIdentifier.lowercased()) {
+            return "userIgnoredBundle bundle=\(bundleIdentifier)"
+        }
         return nil
-    }
-
-    /// 检查指定进程中聚焦的 UI 元素是否为可编辑的文本输入框。
-    /// 若为真，说明用户正在输入框（网址栏、聊天输入框、搜索框等）中编辑文本，
-    /// 应跳过划词翻译，避免干扰正常的文本编辑操作。
-    /// 只做跨进程 AX 查询、不触碰 AppKit 主线程状态，可在后台线程执行——
-    /// 系统里每次左键点击都会触发本检查，同步跑在主线程会造成可感知卡顿。
-    nonisolated private static func isFocusedElementTextInput(pid: pid_t,
-                                                              bundleIdentifier: String?) -> Bool {
-        guard !Task.isCancelled else { return false }
-        let appRef = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appRef, 0.2)
-
-        var focused: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(appRef, kAXFocusedUIElementAttribute as CFString, &focused)
-        guard err == .success, let focusedElement = focused else {
-            return false
-        }
-        guard !Task.isCancelled else { return false }
-
-        let element = focusedElement as! AXUIElement
-
-        var roleVal: CFTypeRef?
-        let roleErr = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleVal)
-        guard roleErr == .success, let role = roleVal as? String else {
-            return false
-        }
-
-        // 单行文本输入框 —— 包括浏览器网址栏、搜索框、表单输入框等。
-        // 用户在这些地方几乎不会需要划词翻译，而是做编辑操作。
-        let singleLineInputRoles: Set<String> = [
-            "AXTextField",
-            "AXSearchField",
-            "AXComboBox",
-        ]
-
-        if singleLineInputRoles.contains(role) {
-            return true
-        }
-
-        // 对于多行文本区（AXTextArea），只在已知的聊天/即时通讯应用中跳过，
-        // 避免影响笔记、文档编辑器等 App 里的正常划词翻译体验。
-        if role == "AXTextArea" {
-            guard let bundleID = bundleIdentifier else { return false }
-            let chatBundleIDs: Set<String> = [
-                "com.tencent.xinWeChat",     // 微信
-                "com.tencent.qq",            // QQ
-                "com.apple.iChat",           // Messages（iMessage）
-                "com.apple.MobileSMS",       // Messages（短信）
-                "com.apple.messages",        // Messages（macOS Ventura+）
-                "com.tinyspeck.slackmacgap", // Slack
-                "com.microsoft.teams",       // Microsoft Teams（经典版）
-                "com.microsoft.teams2",      // Microsoft Teams（新版，2023+ 默认）
-            ]
-            return chatBundleIDs.contains(bundleID)
-        }
-
-        return false
     }
 
     private static func pointDescription(_ point: CGPoint) -> String {
@@ -907,7 +994,8 @@ final class AppController: NSObject {
 
     private func dispatchTranslate(
         _ text: String,
-        mode: TranslationMode
+        mode: TranslationMode,
+        bypassCache: Bool = false
     ) {
         guard text.count <= Self.maxTranslationInputLength else {
             AppLog.debug("Translate rejected: input too long length=\(text.count)")
@@ -938,22 +1026,25 @@ final class AppController: NSObject {
             text: text,
             mode: mode
         )
+        if bypassCache {
+            translationCache.removeValue(forKey: request.cacheKey)
+        }
         window.setLanguages(
             Languages.codeByName,
             source: request.sourceLanguage,
             target: request.targetLanguage
         )
         AppLog.debug(
-            "Translate dispatch version=\(request.version) mode=\(Self.modeDescription(request.mode)) length=\(request.text.count) backend=\(request.backend)"
+            "Translate dispatch version=\(request.version) mode=\(Self.modeDescription(request.mode)) length=\(request.text.count) backend=\(request.backend) bypassCache=\(bypassCache)"
         )
 
-        if presentImmediateResultIfAvailable(for: request) {
+        if !bypassCache, presentImmediateResultIfAvailable(for: request) {
             return
         }
 
         translateTask = Task { [weak self] in
             guard let self = self else { return }
-            await self.runTranslation(request)
+            await self.runTranslation(request, bypassCache: bypassCache)
         }
     }
 
@@ -1041,16 +1132,23 @@ final class AppController: NSObject {
         )
     }
 
-    private func runTranslation(_ request: TranslationRequest) async {
+    private func runTranslation(_ request: TranslationRequest, bypassCache: Bool = false) async {
         do {
-            if await augmentChineseSystemDictionaryIfNeeded(for: request) {
-                return
-            }
-            if await presentSystemDictionaryResultIfAvailable(for: request) {
-                return
-            }
-            if await presentCachedTranslationIfAvailable(for: request) {
-                return
+            if !bypassCache {
+                if await augmentChineseSystemDictionaryIfNeeded(for: request) {
+                    return
+                }
+                if await presentSystemDictionaryResultIfAvailable(for: request) {
+                    return
+                }
+                if await presentCachedTranslationIfAvailable(for: request) {
+                    return
+                }
+            } else {
+                // 显式点击刷新时：中文词典仍尝试重新请求英文释义增强；其他情况直发当前后端重新生成。
+                if await augmentChineseSystemDictionaryIfNeeded(for: request) {
+                    return
+                }
             }
 
             guard let translator = request.translator else { return }
@@ -1322,45 +1420,59 @@ final class AppController: NSObject {
     private func playPronunciationIfNeeded(for text: String, mode: TranslationMode) {
         guard case .dictionary = mode else { return }
         guard Self.isAutoSpeakEnabled() else { return }
-        playPronunciation(for: mode.dictionaryWord ?? text, isAutomatic: true)
+        playPronunciation(
+            for: mode.dictionaryWord ?? text,
+            languageHint: srcLang,
+            target: .source,
+            isAutomatic: true
+        )
     }
 
-    private func playPronunciation(for text: String, isAutomatic: Bool) {
+    private func playPronunciation(for text: String,
+                                   languageHint: String,
+                                   target: SpeechTarget,
+                                   isAutomatic: Bool) {
         let input = Self.pronunciationInput(from: text)
         guard !input.isEmpty else { return }
 
         speechGeneration += 1
         let generation = speechGeneration
+        activeSpeechTarget = target
         speechStatusResetTask?.cancel()
         speechTask?.cancel()
-        window.setSpeechState(.preparing)
+        window.setSpeechState(.preparing, target: target)
         // 音频真正开始播放时即翻为「播放中」，使长句在整段播放期间都显示播放态。
         speechService.onPlaybackStarted = { [weak self] in
             guard let self, self.speechGeneration == generation else { return }
-            self.window.setSpeechState(.playing)
+            self.window.setSpeechState(.playing, target: target)
         }
         speechTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try await speechService.speak(input, languageHint: srcLang)
+                try await speechService.speak(input, languageHint: languageHint)
                 guard !Task.isCancelled, self.speechGeneration == generation else { return }
-                self.window.setSpeechState(.playing)
-                // 按真实剩余播放时长安排回到空闲态；取不到时退回粗略估时。
                 let remaining = self.speechService.currentPlaybackRemainingDuration()
-                    ?? Self.estimatedPlaybackStatusDuration(for: input)
-                self.scheduleSpeechStatusReset(for: generation, after: remaining + 0.3)
+                if let remaining, remaining <= 0.05 {
+                    self.activeSpeechTarget = nil
+                    self.window.setSpeechState(.idle)
+                } else {
+                    self.window.setSpeechState(.playing, target: target)
+                    let duration = remaining ?? Self.estimatedPlaybackStatusDuration(for: input)
+                    self.scheduleSpeechStatusReset(for: generation, after: duration + 0.3)
+                }
             } catch is CancellationError {
                 guard self.speechGeneration == generation else { return }
+                self.activeSpeechTarget = nil
                 self.window.setSpeechState(.idle)
                 return
             } catch {
                 guard self.speechGeneration == generation else { return }
                 let message = Self.userFacingErrorMessage(
                     from: error,
-                    fallback: "发音生成失败，请检查 TTS 配置",
+                    fallback: "发音生成失败，请检查语音配置",
                     maxLength: 80
                 )
-                self.window.setSpeechState(.failed)
+                self.window.setSpeechState(.failed, target: target)
                 self.scheduleSpeechStatusReset(for: generation, after: 2.2)
                 if isAutomatic {
                     AppLog.error("自动发音失败: \(message)")
@@ -1379,6 +1491,7 @@ final class AppController: NSObject {
             guard !Task.isCancelled,
                   let self,
                   self.speechGeneration == generation else { return }
+            self.activeSpeechTarget = nil
             self.window.setSpeechState(.idle)
         }
     }
@@ -1437,7 +1550,7 @@ extension AppController: MouseMonitorDelegate {
             guard let self = self else { return }
             AppLog.debug("Selection event handling begin allowClipboardFallback=\(clipboardFallbackPermitted) allowDeepAX=\(allowDeepAccessibilitySearch) point=\(Self.pointDescription(selectionPoint))")
             guard !self.isMonitoringPaused else { return }
-            if let reason = Self.ignoredFrontmostApplicationReason() {
+            if let reason = self.ignoredFrontmostApplicationReason() {
                 AppLog.debug("Selection event dropped before text lookup: reason=\(reason)")
                 return
             }
@@ -1446,25 +1559,11 @@ extension AppController: MouseMonitorDelegate {
                 return
             }
             let pid = frontApp.processIdentifier
-            let bundleID = frontApp.bundleIdentifier
-            // AX 跨进程查询会阻塞调用线程（最坏 0.2s，见 messaging timeout）。放到后台线程执行，
-            // 避免每次划选/单击探测都占用主 run loop。
-            let isTextInput = await self.selectionFocusLookupGate.perform {
-                Self.isFocusedElementTextInput(pid: pid, bundleIdentifier: bundleID)
-            }
-            guard !Task.isCancelled else {
-                AppLog.debug("Selection event cancelled during focus check")
-                return
-            }
-            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-            if isTextInput {
-                AppLog.debug("Selection event dropped: focused text input")
-                return
-            }
             let text = await self.textSelector.getSelectedText(
                 allowClipboardFallback: clipboardFallbackPermitted,
                 allowDeepAccessibilitySearch: allowDeepAccessibilitySearch,
-                selectionPoint: selectionPoint
+                selectionPoint: selectionPoint,
+                skipIfFocusedElementIsTextInput: true
             )
             guard !Task.isCancelled else {
                 AppLog.debug("Selection event cancelled after text lookup")
@@ -1532,12 +1631,32 @@ extension AppController: FloatingWindowDelegate {
         translatorBackend = backend
         translator = createTranslator()
         window.setBackendLabel(translatorBackend)
+        ConfigStore.shared.update([.backend: translatorBackend])
         AppLog.debug("翻译后端切换为: \(translatorBackend)")
         retranslateLast()
     }
 
     func speakCurrentSource() {
-        playPronunciation(for: window.currentSourceText, isAutomatic: false)
+        playPronunciation(
+            for: window.currentSourceText,
+            languageHint: srcLang,
+            target: .source,
+            isAutomatic: false
+        )
+    }
+
+    func speakCurrentDestination() {
+        let effectiveDestLang = Self.effectiveTargetLanguage(
+            sourceLanguage: srcLang,
+            targetLanguage: destLang,
+            text: window.currentSourceText
+        )
+        playPronunciation(
+            for: window.currentCopyableDestText,
+            languageHint: effectiveDestLang,
+            target: .destination,
+            isAutomatic: false
+        )
     }
 
     func screenshotTranslation() {
@@ -1553,7 +1672,7 @@ extension AppController: FloatingWindowDelegate {
     }
 
     func retranslateCurrent() {
-        retranslateLast()
+        retranslateLast(bypassCache: true)
     }
 
     func submitEditedSource(_ text: String) {
@@ -1584,6 +1703,7 @@ extension AppController: FloatingWindowDelegate {
         // 让所有在途的朗读任务/状态重置失效：自增 generation 后，已排队的 speak 续延
         // 与状态重置都会因 generation 不匹配而成为 no-op，不会再把状态翻回 .playing。
         speechGeneration += 1
+        activeSpeechTarget = nil
         speechStatusResetTask?.cancel()
         speechStatusResetTask = nil
         speechTask?.cancel()
@@ -1600,8 +1720,21 @@ extension AppController: OverlayTranslationControllerDelegate {
         guard let context = overlayContext else { return }
         let source = context.blocks.map(\.text).joined(separator: "\n")
         guard !source.isEmpty else { return }
-        // 复用手动输入管线：整段联合上下文重新翻译，浮窗里可复制/朗读/收藏。
-        translateText(source)
+        let existingTranslation = overlayWindow?.joinedTranslatedText
+        // 先收起贴图窗口，避免两个浮窗重叠遮挡。
+        overlayWindow?.close()
+
+        if let existingTranslation, !existingTranslation.isEmpty {
+            selectionTask?.cancel()
+            translateTask?.cancel()
+            stopSpeech()
+            lastText = source
+            lastTranslationMode = .translation
+            window.setLanguages(Languages.codeByName, source: context.sourceLanguage, target: context.targetLanguage)
+            window.show(srcText: source, destText: existingTranslation, presentation: .translation)
+        } else {
+            translateText(source)
+        }
     }
 
     func overlayRequestedRetry() {

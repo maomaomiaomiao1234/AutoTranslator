@@ -2,15 +2,50 @@ import Carbon
 import Foundation
 
 final class GlobalHotKeyManager {
-    enum Command: UInt32 {
+    enum Command: UInt32, CaseIterable {
         case toggleMonitoring = 1
+        case translateSelection = 2
+        case manualInput = 3
+        case screenshotTranslation = 4
+        case overlayTranslation = 5
+
+        var keyCode: UInt32 {
+            switch self {
+            case .toggleMonitoring: return UInt32(kVK_ANSI_E)
+            case .translateSelection: return UInt32(kVK_ANSI_T)
+            case .manualInput: return UInt32(kVK_ANSI_I)
+            case .screenshotTranslation: return UInt32(kVK_ANSI_S)
+            case .overlayTranslation: return UInt32(kVK_ANSI_O)
+            }
+        }
+
+        var shortcutLabel: String {
+            switch self {
+            case .toggleMonitoring: return GlobalHotKeyManager.monitoringShortcutLabel
+            case .translateSelection: return GlobalHotKeyManager.translateSelectionShortcutLabel
+            case .manualInput: return GlobalHotKeyManager.manualInputShortcutLabel
+            case .screenshotTranslation: return GlobalHotKeyManager.screenshotShortcutLabel
+            case .overlayTranslation: return GlobalHotKeyManager.overlayShortcutLabel
+            }
+        }
     }
 
-    // ⌃⌥E：不能用裸 ⌥E——那是输入重音符的死键组合（⌥E 再按 e 得 é），
-    // 注册成全局热键会吞掉系统级的重音输入，法语/西语用户将无法打字。
+    // 统一使用 ⌃⌥ 组合：避免裸 ⌥+字母 拦截系统重音符死键（如 ⌥E → é）。
     static let monitoringShortcutLabel = "⌃⌥E"
+    static let translateSelectionShortcutLabel = "⌃⌥T"
+    static let manualInputShortcutLabel = "⌃⌥I"
+    static let screenshotShortcutLabel = "⌃⌥S"
+    static let overlayShortcutLabel = "⌃⌥O"
 
     var onToggleMonitoring: (() -> Void)?
+    var onTranslateSelection: (() -> Void)?
+    var onManualInput: (() -> Void)?
+    var onScreenshotTranslation: (() -> Void)?
+    var onOverlayTranslation: (() -> Void)?
+
+    /// 注册失败（例如被其他应用占用）的快捷键标签列表，可供诊断或通知展示。
+    private(set) var failedShortcuts: [String] = []
+    private(set) var isStarted = false
 
     private var eventHandler: EventHandlerRef?
     private var hotKeys: [EventHotKeyRef] = []
@@ -22,6 +57,7 @@ final class GlobalHotKeyManager {
 
     func start() {
         guard eventHandler == nil else { return }
+        failedShortcuts = []
 
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -40,14 +76,23 @@ final class GlobalHotKeyManager {
         guard installStatus == noErr else {
             AppLog.error("注册全局快捷键处理器失败: \(installStatus)")
             eventHandler = nil
+            failedShortcuts = Command.allCases.map(\.shortcutLabel)
             return
         }
 
-        register(
-            command: .toggleMonitoring,
-            keyCode: UInt32(kVK_ANSI_E),
-            shortcutLabel: Self.monitoringShortcutLabel
-        )
+        isStarted = true
+        for command in Command.allCases {
+            register(
+                command: command,
+                keyCode: command.keyCode,
+                shortcutLabel: command.shortcutLabel
+            )
+        }
+    }
+
+    func restart() {
+        stop()
+        start()
     }
 
     func stop() {
@@ -55,6 +100,8 @@ final class GlobalHotKeyManager {
             UnregisterEventHotKey(hotKey)
         }
         hotKeys.removeAll()
+        failedShortcuts = []
+        isStarted = false
 
         if let eventHandler {
             RemoveEventHandler(eventHandler)
@@ -77,6 +124,7 @@ final class GlobalHotKeyManager {
 
         guard status == noErr, let hotKeyRef else {
             AppLog.error("注册全局快捷键 \(shortcutLabel) 失败: \(status)")
+            failedShortcuts.append(shortcutLabel)
             return
         }
 
@@ -88,6 +136,14 @@ final class GlobalHotKeyManager {
         switch command {
         case .toggleMonitoring:
             onToggleMonitoring?()
+        case .translateSelection:
+            onTranslateSelection?()
+        case .manualInput:
+            onManualInput?()
+        case .screenshotTranslation:
+            onScreenshotTranslation?()
+        case .overlayTranslation:
+            onOverlayTranslation?()
         }
     }
 

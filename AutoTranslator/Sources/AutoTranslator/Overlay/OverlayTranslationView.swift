@@ -205,44 +205,56 @@ struct OverlayTranslationView: View {
     // MARK: 控制条
 
     private var strip: some View {
-        HStack(spacing: AppUI.Space.s) {
+        let isCompactStrip = model.stripWidth < 260
+        let itemSpacing = isCompactStrip ? AppUI.Space.xs : AppUI.Space.s
+        return HStack(spacing: itemSpacing) {
             switch model.phase {
             case .recognizing:
                 progressLabel("识别文字中…")
             case .translating:
                 progressLabel("翻译中 \(model.doneCount)/\(model.totalCount)")
             case .done:
-                Chip(
-                    text: model.langChipText,
-                    foreground: AppUI.textSecondary,
-                    background: AppUI.chipWarm
-                )
+                if !isCompactStrip {
+                    Chip(
+                        text: model.langChipText,
+                        foreground: AppUI.textSecondary,
+                        background: AppUI.chipWarm
+                    )
+                    .layoutPriority(0)
+                }
                 if model.failedCount > 0 {
-                    retryButton(title: "重试 \(model.failedCount) 块")
+                    retryButton(title: isCompactStrip ? "重试" : "重试 \(model.failedCount) 块")
+                        .layoutPriority(1)
                 }
                 Spacer(minLength: 0)
-                actionButtons
+                actionButtons(spacing: itemSpacing)
+                    .layoutPriority(1)
             case .noText:
                 Chip(
                     text: "未识别到文字",
                     foreground: AppUI.amber,
                     background: AppUI.chipWarm
                 )
+                .layoutPriority(0)
                 Spacer(minLength: 0)
-                actionButtons
+                actionButtons(spacing: itemSpacing)
+                    .layoutPriority(1)
             case .failed(let message):
                 Chip(
                     text: message,
                     foreground: AppUI.amber,
                     background: AppUI.chipWarm
                 )
+                .layoutPriority(0)
                 retryButton(title: "重试")
+                    .layoutPriority(1)
                 Spacer(minLength: 0)
             }
 
             closeButton
+                .layoutPriority(2)
         }
-        .padding(.horizontal, AppUI.Space.m)
+        .padding(.horizontal, isCompactStrip ? AppUI.Space.s : AppUI.Space.m)
         .frame(width: model.stripWidth, height: OVERLAY_STRIP_HEIGHT)
         .background(stripBackground)
     }
@@ -259,8 +271,8 @@ struct OverlayTranslationView: View {
         }
     }
 
-    private var actionButtons: some View {
-        HStack(spacing: AppUI.Space.s) {
+    private func actionButtons(spacing: CGFloat) -> some View {
+        HStack(spacing: spacing) {
             Button {
                 model.onCopyImage?()
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) {

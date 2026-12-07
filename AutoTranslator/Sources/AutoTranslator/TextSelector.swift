@@ -14,8 +14,17 @@ nonisolated enum SelectionAccessibilityStrategy: Equatable, Sendable {
     }
 }
 
+private nonisolated enum AXSelectionOutcome: Sendable {
+    case text(String)
+    case ignoredTextInput
+    case none
+}
+
 private actor AccessibilityLookupGate {
-    func perform(_ operation: @Sendable () -> String?) -> String? {
+    /// 阻塞式跨进程 AX 同步调用放在单一串行 actor 上执行：
+    /// 权衡上它短暂占用一个 Swift 协作池线程（受 0.2s messaging timeout 约束），
+    /// 换取连续划词时旧查询能迅速观察到取消并排队收尾，不堆积多线程 IPC。
+    func perform(_ operation: @Sendable () -> AXSelectionOutcome) -> AXSelectionOutcome {
         operation()
     }
 }
@@ -38,8 +47,25 @@ final class TextSelector {
         "AXContents" as CFString,
     ]
     nonisolated private static let fastAccessibilityBudget: TimeInterval = 0.18
+    nonisolated private static let fullAccessibilityBudget: TimeInterval = 2.0
     nonisolated private static let maxLocalAXSearchCount = 24
     nonisolated private static let maxLocalAXAncestorCount = 8
+
+    nonisolated private static let singleLineInputRoles: Set<String> = [
+        "AXTextField",
+        "AXSearchField",
+        "AXComboBox",
+    ]
+    nonisolated private static let chatBundleIDs: Set<String> = [
+        "com.tencent.xinWeChat",     // 微信
+        "com.tencent.qq",            // QQ
+        "com.apple.iChat",           // Messages（iMessage）
+        "com.apple.MobileSMS",       // Messages（短信）
+        "com.apple.messages",        // Messages（macOS Ventura+）
+        "com.tinyspeck.slackmacgap", // Slack
+        "com.microsoft.teams",       // Microsoft Teams（经典版）
+        "com.microsoft.teams2",      // Microsoft Teams（新版，2023+ 默认）
+    ]
 
     struct PasteboardItemSnapshot {
         let dataByType: [NSPasteboard.PasteboardType: Data]
@@ -87,74 +113,93 @@ final class TextSelector {
     @MainActor
     func getSelectedText(allowClipboardFallback: Bool = false,
                          allowDeepAccessibilitySearch: Bool = true,
-                         selectionPoint: CGPoint? = nil) async -> String? {
+                         selectionPoint: CGPoint? = nil,
+                         skipIfFocusedElementIsTextInput: Bool = false) async -> String? {
         guard !Task.isCancelled else { return nil }
         guard let frontApp = NSWorkspace.shared.frontmostApplication else {
             AppLog.debug("TextSelector failed: no frontmost application")
             return nil
         }
         let pid = frontApp.processIdentifier
-        let bundleID = frontApp.bundleIdentifier ?? "<unknown>"
-        AppLog.debug("TextSelector begin app=\(bundleID) pid=\(pid) allowClipboardFallback=\(allowClipboardFallback) allowDeepAX=\(allowDeepAccessibilitySearch)")
+        let bundleID = frontApp.bundleIdentifier
+        let bundleLabel = bundleID ?? "<unknown>"
+        AppLog.debug("TextSelector begin app=\(bundleLabel) pid=\(pid) allowClipboardFallback=\(allowClipboardFallback) allowDeepAX=\(allowDeepAccessibilitySearch)")
 
         let strategy = SelectionAccessibilityStrategy.resolve(
             allowClipboardFallback: allowClipboardFallback,
             allowDeepAccessibilitySearch: allowDeepAccessibilitySearch
         )
 
-        // AX 为同步跨进程调用，放到独立 actor 串行执行：新一轮取词取消旧 Task 后，
-        // 旧查询会在当前 AX 调用返回时观察到取消并停止，不会因连续划词堆积多个深搜。
+        // AX 为同步跨进程调用，放到独立 actor 串行执行：合并焦点输入框检查与选区读取，
+        // 避免慢 App 下做两次重复的 kAXFocusedUIElementAttribute 跨进程往返。
         let maxDescendantSearchCount = maxAXDescendantSearchCount
-        let axText = await accessibilityLookupGate.perform {
+        let axOutcome = await accessibilityLookupGate.perform {
             Self.getSelectedTextViaAccessibility(
                 pid: pid,
+                bundleIdentifier: bundleID,
                 selectionPoint: selectionPoint,
                 strategy: strategy,
-                maxDescendantSearchCount: maxDescendantSearchCount
+                maxDescendantSearchCount: maxDescendantSearchCount,
+                skipIfFocusedElementIsTextInput: skipIfFocusedElementIsTextInput
             )
         }
         if Task.isCancelled {
-            AppLog.debug("TextSelector cancelled during AX lookup app=\(bundleID)")
+            AppLog.debug("TextSelector cancelled during AX lookup app=\(bundleLabel)")
             return nil
         }
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
             AppLog.debug("TextSelector discarded: frontmost application changed during AX lookup")
             return nil
         }
-        if let text = axText {
-            AppLog.debug("TextSelector success via AX length=\(text.count) app=\(bundleID)")
+        switch axOutcome {
+        case .ignoredTextInput:
+            AppLog.debug("TextSelector dropped: focused text input app=\(bundleLabel)")
+            return nil
+        case .text(let text):
+            AppLog.debug("TextSelector success via AX length=\(text.count) app=\(bundleLabel)")
             return text
+        case .none:
+            break
         }
 
         guard allowClipboardFallback else {
-            AppLog.debug("TextSelector failed: AX unavailable and clipboard fallback disabled app=\(bundleID)")
+            AppLog.debug("TextSelector failed: AX unavailable and clipboard fallback disabled app=\(bundleLabel)")
             return nil
         }
         let text = await getByClipboard(isSourceCurrent: {
             NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
         })
         if let text {
-            AppLog.debug("TextSelector success via clipboard length=\(text.count) app=\(bundleID)")
+            AppLog.debug("TextSelector success via clipboard length=\(text.count) app=\(bundleLabel)")
         } else {
-            AppLog.debug("TextSelector failed: clipboard fallback returned nil app=\(bundleID)")
+            AppLog.debug("TextSelector failed: clipboard fallback returned nil app=\(bundleLabel)")
         }
         return text
     }
 
     nonisolated private static func getSelectedTextViaAccessibility(
         pid: pid_t,
+        bundleIdentifier: String?,
         selectionPoint: CGPoint?,
         strategy: SelectionAccessibilityStrategy,
-        maxDescendantSearchCount: Int
-    ) -> String? {
-        guard !Task.isCancelled else { return nil }
+        maxDescendantSearchCount: Int,
+        skipIfFocusedElementIsTextInput: Bool
+    ) -> AXSelectionOutcome {
+        guard !Task.isCancelled else { return .none }
         let appRef = AXUIElementCreateApplication(pid)
         // 目标应用无响应时，AX 调用默认可阻塞主线程达数秒；深度搜索会遍历上百个元素，
         // 极端情况下会连锁冻结取词流程。设置消息超时兜底，令单次跨进程查询快速失败。
         AXUIElementSetMessagingTimeout(appRef, 0.2)
-        let deadline: TimeInterval? = strategy == .fastLocal
-            ? ProcessInfo.processInfo.systemUptime + fastAccessibilityBudget
-            : nil
+        let deadline: TimeInterval?
+        switch strategy {
+        case .fastLocal:
+            deadline = ProcessInfo.processInfo.systemUptime + fastAccessibilityBudget
+        case .full:
+            // 关闭剪贴板回退走深度搜索时也设总预算，避免慢 App 卡住 gate 队列数十秒。
+            deadline = ProcessInfo.processInfo.systemUptime + fullAccessibilityBudget
+        case .lightweight:
+            deadline = nil
+        }
 
         let focusedResult = copyAXElementAttribute(appRef, kAXFocusedUIElementAttribute as CFString)
         let focused = focusedResult.element
@@ -162,14 +207,20 @@ final class TextSelector {
             AppLog.debug("TextSelector AX focused element unavailable err=\(focusedResult.error.rawValue)")
         }
 
+        if skipIfFocusedElementIsTextInput,
+           let focused,
+           isTextInputElement(focused, bundleIdentifier: bundleIdentifier) {
+            return .ignoredTextInput
+        }
+
         if let focused, let text = selectedText(from: focused) {
-            return text
+            return .text(text)
         }
         AppLog.debug("TextSelector AX focused selected text unavailable")
 
         guard shouldContinue(until: deadline) else {
             AppLog.debug("TextSelector AX lookup stopped before local search reason=\(stopReason(deadline: deadline))")
-            return nil
+            return .none
         }
 
         if strategy != .lightweight,
@@ -179,17 +230,20 @@ final class TextSelector {
                appRef: appRef,
                deadline: deadline
            ) {
-            return text
+            return .text(text)
         }
 
         guard shouldContinue(until: deadline) else {
             AppLog.debug("TextSelector AX lookup stopped after local search reason=\(stopReason(deadline: deadline))")
-            return nil
+            return .none
         }
 
         if strategy == .lightweight {
             AppLog.debug("TextSelector AX descendant search skipped for lightweight probe")
-            return selectedTextFromFocusedWindow(appRef: appRef)
+            if let text = selectedTextFromFocusedWindow(appRef: appRef) {
+                return .text(text)
+            }
+            return .none
         }
 
         if strategy == .fastLocal {
@@ -201,19 +255,19 @@ final class TextSelector {
                    childAttributes: axLocalChildAttributeNames,
                    deadline: deadline
                ) {
-                return text
+                return .text(text)
             }
 
             guard shouldContinue(until: deadline) else {
                 AppLog.debug("TextSelector AX fast lookup stopped reason=\(stopReason(deadline: deadline))")
-                return nil
+                return .none
             }
 
             if let text = selectedTextFromFocusedWindow(appRef: appRef) {
-                return text
+                return .text(text)
             }
             AppLog.debug("TextSelector AX fast local lookup exhausted; using clipboard fallback")
-            return nil
+            return .none
         }
 
         if let focused,
@@ -222,15 +276,36 @@ final class TextSelector {
                context: "focusedElement",
                maximumCount: maxDescendantSearchCount,
                childAttributes: axChildAttributeNames,
-               deadline: nil
+               deadline: deadline
            ) {
-            return text
+            return .text(text)
         }
 
-        return getSelectedTextViaAccessibilityWindowSearch(
+        if let text = getSelectedTextViaAccessibilityWindowSearch(
             appRef: appRef,
-            maxDescendantSearchCount: maxDescendantSearchCount
-        )
+            maxDescendantSearchCount: maxDescendantSearchCount,
+            deadline: deadline
+        ) {
+            return .text(text)
+        }
+        return .none
+    }
+
+    nonisolated private static func isTextInputElement(_ element: AXUIElement,
+                                                       bundleIdentifier: String?) -> Bool {
+        guard !Task.isCancelled else { return false }
+        var roleVal: CFTypeRef?
+        let roleErr = AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleVal)
+        guard roleErr == .success, let role = roleVal as? String else {
+            return false
+        }
+        if singleLineInputRoles.contains(role) {
+            return true
+        }
+        if role == "AXTextArea", let bundleID = bundleIdentifier {
+            return chatBundleIDs.contains(bundleID)
+        }
+        return false
     }
 
     nonisolated private static func selectedTextNearPoint(_ point: CGPoint,
@@ -288,9 +363,10 @@ final class TextSelector {
 
     nonisolated private static func getSelectedTextViaAccessibilityWindowSearch(
         appRef: AXUIElement,
-        maxDescendantSearchCount: Int
+        maxDescendantSearchCount: Int,
+        deadline: TimeInterval?
     ) -> String? {
-        guard !Task.isCancelled else { return nil }
+        guard shouldContinue(until: deadline) else { return nil }
         let windowResult = copyAXElementAttribute(appRef, kAXFocusedWindowAttribute as CFString)
         if let focusedWindow = windowResult.element {
             if let text = selectedText(from: focusedWindow) {
@@ -301,7 +377,7 @@ final class TextSelector {
                 context: "focusedWindow",
                 maximumCount: maxDescendantSearchCount,
                 childAttributes: axChildAttributeNames,
-                deadline: nil
+                deadline: deadline
             ) {
                 return text
             }
@@ -309,7 +385,7 @@ final class TextSelector {
             AppLog.debug("TextSelector AX focused window unavailable err=\(windowResult.error.rawValue)")
         }
 
-        guard !Task.isCancelled else { return nil }
+        guard shouldContinue(until: deadline) else { return nil }
 
         let windows = copyAXChildElements(from: appRef, attribute: kAXWindowsAttribute as CFString)
         guard !windows.isEmpty else {
@@ -322,7 +398,7 @@ final class TextSelector {
             context: "windows",
             maximumCount: maxDescendantSearchCount,
             childAttributes: axChildAttributeNames,
-            deadline: nil
+            deadline: deadline
         )
     }
 

@@ -3,7 +3,7 @@ import SQLite3
 
 /// SQLite-backed history persistence. The UI only asks this type for one bounded page;
 /// full reads are reserved for explicit import/export operations.
-final class HistoryDatabase {
+nonisolated final class HistoryDatabase {
     private static let transientDestructor = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
     private var connection: OpaquePointer?
@@ -240,6 +240,12 @@ final class HistoryDatabase {
         return sqlite3_changes(connection) > 0
     }
 
+    @discardableResult
+    func clearAll() throws -> Bool {
+        try execute("DELETE FROM history_entries")
+        return sqlite3_changes(connection) > 0
+    }
+
     func trimNonFavorites(keeping limit: Int) throws {
         let statement = try prepare(
             """
@@ -339,22 +345,30 @@ final class HistoryDatabase {
                     CASE source_language
                         WHEN 'auto' THEN '自动检测'
                         WHEN 'zh-CN' THEN '中文简体'
+                        WHEN 'zh-TW' THEN '中文繁体'
                         WHEN 'en' THEN '英语'
                         WHEN 'ja' THEN '日语'
                         WHEN 'ko' THEN '韩语'
                         WHEN 'fr' THEN '法语'
                         WHEN 'de' THEN '德语'
+                        WHEN 'es' THEN '西班牙语'
+                        WHEN 'pt' THEN '葡萄牙语'
                         WHEN 'ru' THEN '俄语'
+                        WHEN 'ar' THEN '阿拉伯语'
                         ELSE source_language
                     END || ' ' ||
                     CASE target_language
                         WHEN 'zh-CN' THEN '中文简体'
+                        WHEN 'zh-TW' THEN '中文繁体'
                         WHEN 'en' THEN '英语'
                         WHEN 'ja' THEN '日语'
                         WHEN 'ko' THEN '韩语'
                         WHEN 'fr' THEN '法语'
                         WHEN 'de' THEN '德语'
+                        WHEN 'es' THEN '西班牙语'
+                        WHEN 'pt' THEN '葡萄牙语'
                         WHEN 'ru' THEN '俄语'
+                        WHEN 'ar' THEN '阿拉伯语'
                         ELSE target_language
                     END || ' ' ||
                     CASE backend
@@ -476,7 +490,7 @@ final class HistoryDatabase {
     }
 }
 
-private enum HistoryDatabaseError: LocalizedError {
+private nonisolated enum HistoryDatabaseError: LocalizedError {
     case sqlite(String)
 
     var errorDescription: String? {

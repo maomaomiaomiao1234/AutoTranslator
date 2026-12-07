@@ -18,12 +18,16 @@ private enum HistoryScope: String, CaseIterable, Identifiable {
 
 struct TranslationHistoryView: View {
     @ObservedObject var store: TranslationHistoryStore
+    var onSpeakText: (_ text: String, _ languageHint: String) -> Void = { _, _ in }
+    var onOpenInFloatingWindow: (_ sourceText: String) -> Void = { _ in }
 
     @State private var searchText = ""
     @State private var scope: HistoryScope = .all
     @State private var selectedID: UUID?
     @State private var showsClearConfirmation = false
+    @State private var showsClearAllConfirmation = false
     @State private var showsExportSheet = false
+    @State private var isTransferring = false
     @State private var transferAlert: HistoryTransferAlert?
     @State private var searchDebounceTask: Task<Void, Never>?
     @FocusState private var isSearchFocused: Bool
@@ -75,6 +79,14 @@ struct TranslationHistoryView: View {
             }
         } message: {
             Text("收藏内容会保留，此操作无法撤销。")
+        }
+        .alert("清空全部历史（含收藏）？", isPresented: $showsClearAllConfirmation) {
+            Button("取消", role: .cancel) {}
+            Button("全部清空", role: .destructive) {
+                store.clearAll()
+            }
+        } message: {
+            Text("这将永久删除所有翻译历史与收藏记录，此操作无法撤销。")
         }
         .alert(transferAlert?.title ?? "", isPresented: transferAlertIsPresented) {
             Button("好", role: .cancel) {
@@ -135,10 +147,14 @@ struct TranslationHistoryView: View {
             Button {
                 showsExportSheet = true
             } label: {
-                Image(systemName: "square.and.arrow.up")
+                if isTransferring {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "square.and.arrow.up")
+                }
             }
             .buttonStyle(IconButtonStyle(tint: AppUI.textSecondary, size: 32))
-            .disabled(store.totalEntryCount == 0)
+            .disabled(store.totalEntryCount == 0 || isTransferring)
             .help("导出历史记录")
             .accessibilityLabel("导出历史记录")
 
@@ -148,18 +164,46 @@ struct TranslationHistoryView: View {
                 Image(systemName: "square.and.arrow.down")
             }
             .buttonStyle(IconButtonStyle(tint: AppUI.textSecondary, size: 32))
+            .disabled(isTransferring)
             .help("导入历史记录")
             .accessibilityLabel("导入历史记录")
 
-            Button {
-                showsClearConfirmation = true
+            Menu {
+                Button {
+                    store.setAutoSaveEnabled(!store.isAutoSaveEnabled)
+                } label: {
+                    if store.isAutoSaveEnabled {
+                        Label("自动保存新翻译记录", systemImage: "checkmark")
+                    } else {
+                        Text("自动保存新翻译记录")
+                    }
+                }
+                Divider()
+                Button("清空非收藏历史…", role: .destructive) {
+                    showsClearConfirmation = true
+                }
+                .disabled(store.totalEntryCount == store.favoriteEntryCount)
+
+                Button("清空全部历史（含收藏）…", role: .destructive) {
+                    showsClearAllConfirmation = true
+                }
+                .disabled(store.totalEntryCount == 0)
             } label: {
-                Image(systemName: "trash")
+                Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(AppUI.textSecondary)
+                    .frame(width: 32, height: 32)
+                    .background(AppUI.toolbarGhost)
+                    .clipShape(Capsule())
+                    .overlay {
+                        Capsule().stroke(AppUI.buttonBorder, lineWidth: 1)
+                    }
             }
-            .buttonStyle(IconButtonStyle(tint: AppUI.textSecondary, size: 32))
-            .disabled(store.totalEntryCount == store.favoriteEntryCount)
-            .help("清空非收藏历史")
-            .accessibilityLabel("清空非收藏历史")
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .help("历史记录隐私与清理选项")
+            .accessibilityLabel("历史记录隐私与清理选项")
         }
         .padding(.horizontal, AppUI.Space.xxl)
         .padding(.vertical, AppUI.Space.l)
@@ -297,6 +341,9 @@ struct TranslationHistoryView: View {
                 onToggleFavorite: { store.toggleFavorite(id: selectedEntry.id) },
                 onCopySource: { copyToPasteboard(selectedEntry.sourceText) },
                 onCopyTranslation: { copyToPasteboard(selectedEntry.translatedText) },
+                onSpeakSource: { onSpeakText(selectedEntry.sourceText, selectedEntry.sourceLanguage) },
+                onSpeakTranslation: { onSpeakText(selectedEntry.translatedText, selectedEntry.targetLanguage) },
+                onOpenInFloatingWindow: { onOpenInFloatingWindow(selectedEntry.sourceText) },
                 onDelete: { store.delete(id: selectedEntry.id) }
             )
         } else {
@@ -377,14 +424,19 @@ struct TranslationHistoryView: View {
             "\(baseName)-\(dateFormatter.string(from: Date())).\(format.fileExtension)"
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let count = try store.exportEntries(favoritesOnly: favoritesOnly, format: format, to: url)
-            transferAlert = HistoryTransferAlert(
-                title: "导出完成",
-                message: "已导出 \(count) 条\(favoritesOnly ? "收藏" : "历史")记录。"
-            )
-        } catch {
-            transferAlert = HistoryTransferAlert(title: "导出失败", message: error.localizedDescription)
+        isTransferring = true
+        Task {
+            do {
+                let count = try await store.exportEntriesAsync(favoritesOnly: favoritesOnly, format: format, to: url)
+                isTransferring = false
+                transferAlert = HistoryTransferAlert(
+                    title: "导出完成",
+                    message: "已导出 \(count) 条\(favoritesOnly ? "收藏" : "历史")记录。"
+                )
+            } catch {
+                isTransferring = false
+                transferAlert = HistoryTransferAlert(title: "导出失败", message: error.localizedDescription)
+            }
         }
     }
 
@@ -398,14 +450,19 @@ struct TranslationHistoryView: View {
         panel.allowsMultipleSelection = false
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let result = try store.importEntries(from: url)
-            transferAlert = HistoryTransferAlert(
-                title: "导入完成",
-                message: importSummary(for: result)
-            )
-        } catch {
-            transferAlert = HistoryTransferAlert(title: "导入失败", message: error.localizedDescription)
+        isTransferring = true
+        Task {
+            do {
+                let result = try await store.importEntriesAsync(from: url)
+                isTransferring = false
+                transferAlert = HistoryTransferAlert(
+                    title: "导入完成",
+                    message: importSummary(for: result)
+                )
+            } catch {
+                isTransferring = false
+                transferAlert = HistoryTransferAlert(title: "导入失败", message: error.localizedDescription)
+            }
         }
     }
 
@@ -668,6 +725,9 @@ private struct HistoryEntryDetail: View {
     let onToggleFavorite: () -> Void
     let onCopySource: () -> Void
     let onCopyTranslation: () -> Void
+    let onSpeakSource: () -> Void
+    let onSpeakTranslation: () -> Void
+    let onOpenInFloatingWindow: () -> Void
     let onDelete: () -> Void
 
     var body: some View {
@@ -677,12 +737,14 @@ private struct HistoryEntryDetail: View {
                 textSection(
                     title: "原文",
                     symbol: "text.alignleft",
-                    text: entry.sourceText
+                    text: entry.sourceText,
+                    onSpeak: onSpeakSource
                 )
                 textSection(
                     title: entry.kind == .translation ? "译文" : "释义",
                     symbol: entry.kind == .translation ? "character.book.closed" : "book.closed",
-                    text: entry.translatedText
+                    text: entry.translatedText,
+                    onSpeak: onSpeakTranslation
                 )
             }
             .padding(AppUI.Space.xxl)
@@ -712,6 +774,12 @@ private struct HistoryEntryDetail: View {
 
             Spacer(minLength: 0)
 
+            Button(action: onOpenInFloatingWindow) {
+                Label("在浮窗重译", systemImage: "macwindow")
+            }
+            .buttonStyle(.bordered)
+            .help("在翻译浮窗中重新翻译此原文")
+
             Button(action: onToggleFavorite) {
                 Label(
                     entry.isFavorite ? "已收藏" : "收藏",
@@ -733,7 +801,8 @@ private struct HistoryEntryDetail: View {
 
     private func textSection(title: String,
                              symbol: String,
-                             text: String) -> some View {
+                             text: String,
+                             onSpeak: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: AppUI.Space.m) {
             HStack(spacing: AppUI.Space.s) {
                 Image(systemName: symbol)
@@ -743,6 +812,13 @@ private struct HistoryEntryDetail: View {
                     .font(.system(size: AppUI.FontSize.section, weight: .bold))
                     .foregroundStyle(AppUI.textPrimary)
                 Spacer()
+                Button(action: onSpeak) {
+                    Image(systemName: "speaker.wave.2")
+                }
+                .buttonStyle(IconButtonStyle(size: 26))
+                .help("朗读\(title)")
+                .accessibilityLabel("朗读\(title)")
+
                 CopyFeedbackButton(textToCopy: { text }, size: 26, helpText: "复制\(title)")
             }
 

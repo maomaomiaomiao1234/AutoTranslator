@@ -8,29 +8,61 @@ nonisolated enum TextBlockGrouper {
     static func group(lines: [OCRLine]) -> [TextBlock] {
         guard !lines.isEmpty else { return [] }
 
-        let sorted = lines.sorted(by: readingOrder)
-        var blocks: [[OCRLine]] = []
-        var current: [OCRLine] = [sorted[0]]
+        let count = lines.count
+        var parent = Array(0..<count)
 
-        for line in sorted.dropFirst() {
-            if let last = current.last, belongsToSameBlock(last, line) {
-                current.append(line)
-            } else {
-                blocks.append(current)
-                current = [line]
+        func find(_ x: Int) -> Int {
+            var current = x
+            while parent[current] != current {
+                parent[current] = parent[parent[current]]
+                current = parent[current]
+            }
+            return current
+        }
+
+        func union(_ a: Int, _ b: Int) {
+            let ra = find(a)
+            let rb = find(b)
+            if ra != rb {
+                parent[rb] = ra
             }
         }
-        blocks.append(current)
 
-        return blocks.map(makeBlock)
+        // 两两建边 + 并查集：避免仅按阅读顺序与前一行链式比较时，
+        // 多栏排版（左1→右1→左2→右2）被拆碎成单行块。
+        for i in 0..<count {
+            for j in (i + 1)..<count {
+                if belongsToSameBlock(lines[i], lines[j]) {
+                    union(i, j)
+                }
+            }
+        }
+
+        var groupedByRoot: [Int: [OCRLine]] = [:]
+        for index in 0..<count {
+            groupedByRoot[find(index), default: []].append(lines[index])
+        }
+
+        let blocks = groupedByRoot.values.map { cluster in
+            makeBlock(from: sortInReadingOrder(cluster))
+        }
+        return sortBlocksInReadingOrder(blocks)
     }
 
-    // MARK: - 合并判定
+    // MARK: - 合并判定（对称关系）
 
-    /// 相邻两行是否属于同一段落块。
-    private static func belongsToSameBlock(_ previous: OCRLine, _ next: OCRLine) -> Bool {
-        let a = previous.rect
-        let b = next.rect
+    /// 两行是否属于同一段落块（满足交换律，与入参顺序无关）。
+    private static func belongsToSameBlock(_ first: OCRLine, _ second: OCRLine) -> Bool {
+        let a: CGRect
+        let b: CGRect
+        if first.rect.midY <= second.rect.midY {
+            a = first.rect
+            b = second.rect
+        } else {
+            a = second.rect
+            b = first.rect
+        }
+
         let minHeight = min(a.height, b.height)
         guard minHeight > 0 else { return false }
 
@@ -58,13 +90,41 @@ nonisolated enum TextBlockGrouper {
         return overlapEnough || leftAligned
     }
 
-    private static func readingOrder(_ lhs: OCRLine, _ rhs: OCRLine) -> Bool {
-        // 图像像素坐标为左上原点：y 小者在上。行中心接近视为同一行，再按 x 排。
-        let yDelta = abs(lhs.rect.midY - rhs.rect.midY)
-        if yDelta > 0.5 * min(lhs.rect.height, rhs.rect.height) {
-            return lhs.rect.midY < rhs.rect.midY
+    // MARK: - 严格弱序阅读排序（两阶段视觉行分组，避免容差比较破坏传递性）
+
+    private static func sortInReadingOrder(_ lines: [OCRLine]) -> [OCRLine] {
+        guard lines.count > 1 else { return lines }
+        let byY = lines.sorted { lhs, rhs in
+            if lhs.rect.midY != rhs.rect.midY { return lhs.rect.midY < rhs.rect.midY }
+            return lhs.rect.minX < rhs.rect.minX
         }
-        return lhs.rect.minX < rhs.rect.minX
+
+        var visualRows: [[OCRLine]] = []
+        for line in byY {
+            if var lastRow = visualRows.last,
+               let anchor = lastRow.first,
+               abs(line.rect.midY - anchor.rect.midY) <= 0.5 * min(line.rect.height, anchor.rect.height) {
+                lastRow.append(line)
+                visualRows[visualRows.count - 1] = lastRow
+            } else {
+                visualRows.append([line])
+            }
+        }
+
+        return visualRows.flatMap { row in
+            row.sorted { lhs, rhs in
+                if lhs.rect.minX != rhs.rect.minX { return lhs.rect.minX < rhs.rect.minX }
+                return lhs.rect.midY < rhs.rect.midY
+            }
+        }
+    }
+
+    private static func sortBlocksInReadingOrder(_ blocks: [TextBlock]) -> [TextBlock] {
+        guard blocks.count > 1 else { return blocks }
+        return blocks.sorted { lhs, rhs in
+            if lhs.pxRect.minY != rhs.pxRect.minY { return lhs.pxRect.minY < rhs.pxRect.minY }
+            return lhs.pxRect.minX < rhs.pxRect.minX
+        }
     }
 
     // MARK: - 组块

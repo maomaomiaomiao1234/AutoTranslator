@@ -7,12 +7,16 @@ nonisolated enum Languages {
     static let all: [(name: String, code: String)] = [
         ("自动检测", "auto"),
         ("中文简体", "zh-CN"),
+        ("中文繁体", "zh-TW"),
         ("英语", "en"),
         ("日语", "ja"),
         ("韩语", "ko"),
         ("法语", "fr"),
         ("德语", "de"),
+        ("西班牙语", "es"),
+        ("葡萄牙语", "pt"),
         ("俄语", "ru"),
+        ("阿拉伯语", "ar"),
     ]
 
     /// 显示名 → 代码

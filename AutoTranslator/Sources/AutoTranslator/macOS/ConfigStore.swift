@@ -18,11 +18,16 @@ final class ConfigStore {
         case ttsVoice = "TTS_VOICE"
         case ttsBaseURL = "TTS_BASE_URL"
         case ttsKey = "TTS_API_KEY"
+        case ttsSystemFallback = "TTS_SYSTEM_FALLBACK"
         case srcLang = "SRC_LANG"
         case destLang = "DEST_LANG"
         case theme = "THEME"
         case floatingWindowMode = "FLOATING_WINDOW_MODE"
         case clipboardFallback = "CLIPBOARD_FALLBACK"
+        case selectionTriggerMode = "SELECTION_TRIGGER_MODE"
+        case ignoredBundleIDs = "IGNORED_BUNDLE_IDS"
+        case historyAutoSave = "HISTORY_AUTO_SAVE"
+        case globalHotKeysEnabled = "GLOBAL_HOTKEYS_ENABLED"
     }
 
     /// 敏感秘钥：存 Keychain，不落 config.json。
@@ -72,17 +77,21 @@ final class ConfigStore {
         return cache
     }
 
-    /// 将当前配置导出到进程环境变量（不覆盖已有环境变量）。
-    /// 非秘钥来自 cache；秘钥从 Keychain 合并条目一次性读出（仅注入内存环境，不落盘）。
+    /// 启动期保留的无副作用兼容入口；配置直接通过 `resolvedValue(for:)` 读取
+    /// （进程启动环境变量优先，其次 ConfigStore 内存态），不再在运行期调用
+    /// 非线程安全的 `setenv`/`unsetenv` 修改全局 `environ`。
     func applyToEnvironment() {
-        for (key, value) in cache where ProcessInfo.processInfo.environment[key] == nil {
-            setenv(key, value, 0)
-        }
         loadSecretsIfNeeded()
-        for (account, value) in secretsCache
-            where !value.isEmpty && ProcessInfo.processInfo.environment[account] == nil {
-            setenv(account, value, 0)
+    }
+
+    /// 按「进程环境变量优先，其次本地配置/Keychain」解析配置值。
+    func resolvedValue(for key: Key) -> String? {
+        if let envValue = ProcessInfo.processInfo.environment[key.rawValue]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !envValue.isEmpty {
+            return envValue
         }
+        return get(key)
     }
 
     func get(_ key: Key) -> String? {
@@ -94,7 +103,7 @@ final class ConfigStore {
         return cache[key.rawValue]
     }
 
-    /// 写入若干键值，nil 表示删除该键。秘钥写 Keychain 合并条目，其余写 config.json；两者都同步到环境变量。
+    /// 写入若干键值，nil 表示删除该键。秘钥写 Keychain 合并条目，其余写 config.json。
     func update(_ updates: [Key: String?]) {
         var secretsChanged = false
         for (key, value) in updates {
@@ -107,7 +116,6 @@ final class ConfigStore {
                 } else {
                     cache[key.rawValue] = trimmed
                 }
-                setenv(key.rawValue, trimmed, 1)
             } else {
                 if Self.secretKeys.contains(key) {
                     loadSecretsIfNeeded()
@@ -117,7 +125,6 @@ final class ConfigStore {
                 } else {
                     cache.removeValue(forKey: key.rawValue)
                 }
-                unsetenv(key.rawValue)
             }
         }
         if secretsChanged {

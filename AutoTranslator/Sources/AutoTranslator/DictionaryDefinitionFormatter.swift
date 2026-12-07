@@ -1,8 +1,8 @@
 import Foundation
 
-struct DictionaryDisplayEntry {
-    struct Line {
-        enum Kind {
+nonisolated struct DictionaryDisplayEntry: Sendable {
+    nonisolated struct Line: Sendable {
+        nonisolated enum Kind: Equatable, Sendable {
             case section
             case sense
             case example
@@ -40,8 +40,18 @@ enum DictionaryDefinitionFormatter {
         "COMPOUNDS",
     ]
 
+    nonisolated private static let sectionRegexes: [(title: String, regex: NSRegularExpression)] = sectionTitles.compactMap { title in
+        let pattern = "\\s*\(NSRegularExpression.escapedPattern(for: title))\\s*"
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        return (title, regex)
+    }
+    nonisolated private static let exampleMarkerRegex = try! NSRegularExpression(pattern: "\\s*▸\\s*")
+    nonisolated private static let circledNumberRegex = try! NSRegularExpression(pattern: "\\s*([\(circledNumbers)])\\s*")
+    // 排除缩写如 "U. S. A." / "J. K. Rowling"：前不接单字母缩写、后不紧跟单字母缩写。
+    nonisolated private static let letteredSectionRegex = try! NSRegularExpression(pattern: "(?<![A-Z]\\.)\\s+([A-Z]\\.\\s+(?![A-Z]\\.))")
+    nonisolated private static let multiNewlineRegex = try! NSRegularExpression(pattern: "\\n{3,}")
+
     /// 解析结果记忆缓存:同一 (word, definition) 在 SwiftUI 反复重渲染时只解析一次。
-    /// entry() 内部会编译多条正则并多次切分字符串,每帧重算代价不小;命中缓存即省去。
     nonisolated private static let entryCache = LRUCache<String, DictionaryDisplayEntry>(capacity: 64)
 
     nonisolated static func entry(word: String, definition: String) -> DictionaryDisplayEntry {
@@ -137,18 +147,14 @@ enum DictionaryDefinitionFormatter {
     nonisolated private static func insertReadableBreaks(in body: String) -> String {
         var text = normalizedWhitespace(body)
 
-        for title in sectionTitles {
-            text = replacing(
-                pattern: "\\s*\(NSRegularExpression.escapedPattern(for: title))\\s*",
-                in: text,
-                template: "\n\(title)\n"
-            )
+        for item in sectionRegexes {
+            text = replacing(regex: item.regex, in: text, template: "\n\(item.title)\n")
         }
 
-        text = replacing(pattern: "\\s*▸\\s*", in: text, template: "\n▸ ")
-        text = replacing(pattern: "\\s*([\(circledNumbers)])\\s*", in: text, template: "\n$1 ")
-        text = replacing(pattern: "\\s+([A-Z]\\.\\s+)", in: text, template: "\n$1")
-        text = replacing(pattern: "\\n{3,}", in: text, template: "\n\n")
+        text = replacing(regex: exampleMarkerRegex, in: text, template: "\n▸ ")
+        text = replacing(regex: circledNumberRegex, in: text, template: "\n$1 ")
+        text = replacing(regex: letteredSectionRegex, in: text, template: "\n$1")
+        text = replacing(regex: multiNewlineRegex, in: text, template: "\n\n")
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -204,8 +210,7 @@ enum DictionaryDefinitionFormatter {
         return prefix.first?.isUppercase == true
     }
 
-    nonisolated private static func replacing(pattern: String, in text: String, template: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+    nonisolated private static func replacing(regex: NSRegularExpression, in text: String, template: String) -> String {
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return regex.stringByReplacingMatches(in: text, range: range, withTemplate: template)
     }

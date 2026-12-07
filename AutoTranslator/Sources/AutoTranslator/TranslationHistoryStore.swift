@@ -18,7 +18,7 @@ nonisolated enum TranslationHistoryKind: String, Codable, CaseIterable, Sendable
     }
 }
 
-nonisolated struct TranslationHistoryImportResult: Equatable {
+nonisolated struct TranslationHistoryImportResult: Equatable, Sendable {
     let acceptedCount: Int
     let addedCount: Int
     let updatedCount: Int
@@ -82,11 +82,14 @@ final class TranslationHistoryStore: ObservableObject {
     @Published private(set) var revision = 0
 
     private let legacyFileURL: URL
+    private let databaseURL: URL
     /// nil 表示连内存库都建不出来（SQLite 本身异常）：历史功能本会话整体停用，但应用不崩溃。
     private let database: HistoryDatabase?
     /// false = 磁盘库打开失败、当前会话跑在内存库（或完全停用）上，重启后本会话记录丢失。
     /// 此时绝不能迁移/改名旧版 history.json，否则下次启动磁盘库恢复时旧历史被静默丢弃。
     private(set) var isPersistent: Bool
+    /// 是否自动记录新的翻译历史（隐私控制，默认开启）。
+    @Published var isAutoSaveEnabled: Bool = true
     private let maxRecentItems: Int
     private let pageSize: Int
     private var searchText = ""
@@ -116,10 +119,14 @@ final class TranslationHistoryStore: ObservableObject {
         }
 
         self.legacyFileURL = resolvedLegacyURL
+        self.databaseURL = databaseURL
         self.database = resolvedDatabase
         self.isPersistent = resolvedIsPersistent
         self.maxRecentItems = max(1, maxRecentItems)
         self.pageSize = max(1, pageSize)
+        if fileURL == nil {
+            self.isAutoSaveEnabled = Self.loadAutoSavePreference()
+        }
 
         if isPersistent {
             migrateLegacyHistoryIfNeeded()
@@ -173,6 +180,20 @@ final class TranslationHistoryStore: ObservableObject {
         entries = []
     }
 
+    func setAutoSaveEnabled(_ enabled: Bool) {
+        guard isAutoSaveEnabled != enabled else { return }
+        isAutoSaveEnabled = enabled
+        ConfigStore.shared.update([.historyAutoSave: enabled ? nil : "false"])
+    }
+
+    private static func loadAutoSavePreference() -> Bool {
+        let value = ConfigStore.shared.resolvedValue(for: .historyAutoSave)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() ?? ""
+        guard !value.isEmpty else { return true }
+        return !["0", "false", "no", "off"].contains(value)
+    }
+
     @discardableResult
     func record(sourceText: String,
                 translatedText: String,
@@ -181,6 +202,7 @@ final class TranslationHistoryStore: ObservableObject {
                 backend: String,
                 kind: TranslationHistoryKind,
                 at date: Date = Date()) -> UUID? {
+        guard isAutoSaveEnabled else { return nil }
         let source = sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
         let translation = translatedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !source.isEmpty, !translation.isEmpty else { return nil }
@@ -242,6 +264,115 @@ final class TranslationHistoryStore: ObservableObject {
         } catch {
             AppLog.error("清空历史记录失败: \(error.localizedDescription)")
         }
+    }
+
+    func clearAll() {
+        do {
+            guard let database, try database.clearAll() else { return }
+            currentPage = 0
+            refreshAfterMutation()
+        } catch {
+            AppLog.error("清空全部历史记录失败: \(error.localizedDescription)")
+        }
+    }
+
+    /// 异步导出：数据库全量读取、JSON/Markdown/HTML 渲染与文件写盘放后台线程，
+    /// 避免大历史集阻塞主线程 UI。PDF 因依赖 AppKit TextKit 仍在主线程生成，
+    /// 但数据库读取与最终写盘仍放后台。
+    func exportEntriesAsync(favoritesOnly: Bool,
+                            format: HistoryExportFormat,
+                            to url: URL) async throws -> Int {
+        guard database != nil else { throw TranslationHistoryTransferError.historyUnavailable }
+        let dbURL = databaseURL
+        let persistent = isPersistent
+        let context = HistoryExportContext(favoritesOnly: favoritesOnly)
+
+        let entriesToExport: [TranslationHistoryEntry]
+        if persistent {
+            entriesToExport = try await Task.detached(priority: .userInitiated) {
+                let reader = try HistoryDatabase(fileURL: dbURL)
+                return try reader.fetchAll(favoritesOnly: favoritesOnly)
+            }.value
+        } else {
+            entriesToExport = try database!.fetchAll(favoritesOnly: favoritesOnly)
+        }
+
+        if format == .pdf {
+            let pdfData = try HistoryExportRenderer.pdfData(for: entriesToExport, context: context)
+            try await Task.detached(priority: .userInitiated) {
+                try pdfData.write(to: url, options: [.atomic])
+            }.value
+            return entriesToExport.count
+        }
+
+        return try await Task.detached(priority: .userInitiated) {
+            let data: Data
+            switch format {
+            case .json:
+                data = try Self.makeEncoder().encode(entriesToExport)
+            case .markdown:
+                data = Data(HistoryExportRenderer.markdown(for: entriesToExport, context: context).utf8)
+            case .html:
+                data = Data(HistoryExportRenderer.html(for: entriesToExport, context: context).utf8)
+            case .pdf:
+                fatalError("PDF handled above")
+            }
+            try data.write(to: url, options: [.atomic])
+            return entriesToExport.count
+        }.value
+    }
+
+    /// 异步导入：文件读取、JSON 解码与去重合并在后台线程执行，写库与刷新回归主线程。
+    func importEntriesAsync(from url: URL) async throws -> TranslationHistoryImportResult {
+        guard let database else { throw TranslationHistoryTransferError.historyUnavailable }
+        let dbURL = databaseURL
+        let persistent = isPersistent
+
+        let (acceptedCount, mergeResult): (Int, HistoryMergeResult) = try await Task.detached(priority: .userInitiated) {
+            let data = try Data(contentsOf: url)
+            let decodedEntries: [TranslationHistoryEntry]
+            do {
+                decodedEntries = try Self.makeDecoder().decode([TranslationHistoryEntry].self, from: data)
+            } catch {
+                throw TranslationHistoryTransferError.invalidFile
+            }
+
+            let importedEntries = decodedEntries.compactMap(Self.normalized)
+            guard !importedEntries.isEmpty else {
+                throw TranslationHistoryTransferError.noImportableEntries
+            }
+
+            let existingEntries: [TranslationHistoryEntry]
+            if persistent {
+                let reader = try HistoryDatabase(fileURL: dbURL)
+                existingEntries = try reader.fetchAll()
+            } else {
+                existingEntries = []
+            }
+            let deduped = Self.mergeDuplicateImports(importedEntries)
+            if persistent {
+                let merged = Self.merging(existingEntries: existingEntries, importedEntries: deduped)
+                return (importedEntries.count, merged)
+            }
+            return (importedEntries.count, HistoryMergeResult(entries: deduped, addedCount: deduped.count, updatedCount: 0))
+        }.value
+
+        let finalMerge: HistoryMergeResult
+        if persistent {
+            finalMerge = mergeResult
+        } else {
+            let existing = try database.fetchAll()
+            finalMerge = Self.merging(existingEntries: existing, importedEntries: mergeResult.entries)
+        }
+        try database.replaceAll(with: finalMerge.entries)
+        try database.trimNonFavorites(keeping: maxRecentItems)
+        currentPage = 0
+        refreshAfterMutation()
+        return TranslationHistoryImportResult(
+            acceptedCount: acceptedCount,
+            addedCount: finalMerge.addedCount,
+            updatedCount: finalMerge.updatedCount
+        )
     }
 
     @discardableResult
@@ -539,7 +670,7 @@ private nonisolated struct HistoryEntryIdentity: Hashable {
     let kind: String
 }
 
-private nonisolated struct HistoryMergeResult {
+private nonisolated struct HistoryMergeResult: Sendable {
     let entries: [TranslationHistoryEntry]
     let addedCount: Int
     let updatedCount: Int

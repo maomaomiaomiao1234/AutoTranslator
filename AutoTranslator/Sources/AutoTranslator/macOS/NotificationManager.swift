@@ -45,12 +45,12 @@ final class NotificationManager: NSObject {
         state = .requesting
         // 不设 delegate 的话，应用前台（浮窗为 key）时系统一律不显示横幅。
         UNUserNotificationCenter.current().delegate = self
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { [weak self] granted, error in
             if let error {
                 AppLog.error("通知权限请求失败: \(error)")
             }
             // 回调线程不定；状态与队列都是主线程数据。
-            DispatchQueue.main.async { [weak self] in
+            DispatchQueue.main.async {
                 guard let self else { return }
                 self.state = granted ? .granted : .denied
                 let queued = self.pendingPosts

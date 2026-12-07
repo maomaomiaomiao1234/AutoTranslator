@@ -273,6 +273,100 @@ struct LanguageHeuristicsTests {
             systemDefinitionAvailable: false
         ))
     }
+
+    @Test
+    func pureKanjiJapaneseIsNotMisclassifiedAsChinese() {
+        for sample in ["東京駅", "経済", "図書館", "翻訳", "電気"] {
+            #expect(!LanguageHeuristics.isLikelyChinese(sample))
+            #expect(LanguageHeuristics.effectiveTargetLanguage(
+                sourceLanguage: "auto",
+                configuredTargetLanguage: "zh-CN",
+                text: sample
+            ) == "zh-CN")
+        }
+    }
+
+    @Test
+    func englishSentenceWithFewHanCharactersKeepsChineseTarget() {
+        let mixed = "See 笔记 for details about the implementation"
+        #expect(!LanguageHeuristics.isLikelyChinese(mixed))
+        #expect(LanguageHeuristics.effectiveTargetLanguage(
+            sourceLanguage: "auto",
+            configuredTargetLanguage: "zh-CN",
+            text: mixed
+        ) == "zh-CN")
+
+        let mostlyChinese = "使用 Swift 开发 macOS 划词翻译应用"
+        #expect(LanguageHeuristics.isLikelyChinese(mostlyChinese))
+        #expect(LanguageHeuristics.effectiveTargetLanguage(
+            sourceLanguage: "auto",
+            configuredTargetLanguage: "zh-CN",
+            text: mostlyChinese
+        ) == "en")
+    }
+
+    @Test
+    func katakanaMiddleDotInChineseNameDoesNotTriggerJapaneseDetection() {
+        let name = "斯蒂芬・金"
+        #expect(!LanguageHeuristics.containsJapaneseKana(name))
+        #expect(LanguageHeuristics.isLikelyChinese(name))
+        #expect(LanguageHeuristics.effectiveTargetLanguage(
+            sourceLanguage: "auto",
+            configuredTargetLanguage: "zh-CN",
+            text: name
+        ) == "en")
+    }
+
+    @Test
+    func spacelessJapaneseKanaRequiresSystemDictionaryEntryForDictionaryMode() {
+        #expect(!LanguageHeuristics.shouldUseDictionaryMode(
+            for: "よろしくおねがいします",
+            systemDefinitionAvailable: false
+        ))
+        #expect(LanguageHeuristics.shouldUseDictionaryMode(
+            for: "ありがとう",
+            systemDefinitionAvailable: true
+        ))
+        #expect(LanguageHeuristics.containsJapaneseKana("ｶﾀｶﾅ"))
+        #expect(!LanguageHeuristics.isLikelyChinese("ｶﾀｶﾅ漢字"))
+    }
+}
+
+struct DictionaryDefinitionFormatterTests {
+    @Test
+    func parsesPipeHeaderSectionsCircledSensesAndExamples() {
+        let raw = "run | /rʌn/ | verb ① 跑；奔跑 ▸ She runs every morning. ② 经营 PHRASAL VERBS run out 用完"
+        let entry = DictionaryDefinitionFormatter.entry(word: "run", definition: raw)
+
+        #expect(entry.title == "run")
+        #expect(entry.pronunciation == "/rʌn/")
+        #expect(entry.lines.contains(where: { $0.kind == .sense && $0.marker == "①" }))
+        #expect(entry.lines.contains(where: { $0.kind == .example && $0.value == "She runs every morning." }))
+        #expect(entry.lines.contains(where: { $0.kind == .section && $0.text == "PHRASAL VERBS" }))
+    }
+
+    @Test
+    func doesNotSplitInitialismsLikeUSAIntoSeparateLines() {
+        let raw = "federal | /ˈfedərəl/ | ① 联邦的 ▸ The U. S. A. is a federal republic."
+        let entry = DictionaryDefinitionFormatter.entry(word: "federal", definition: raw)
+        let example = entry.lines.first(where: { $0.kind == .example })
+        #expect(example?.value?.contains("U. S. A.") == true)
+    }
+}
+
+struct GoogleTranslatorGuardrailTests {
+    @Test
+    func rejectsChineseTextWhosePercentEncodedQueryExceedsLimit() {
+        let longChinese = String(repeating: "汉", count: 1000) // < 1800 字符，但 URL 编码后约 9000 字节
+        #expect(throws: (any Error).self) {
+            try GoogleTranslator.validateInputLength(longChinese)
+        }
+    }
+
+    @Test
+    func acceptsModerateTextWithinEncodedLimit() throws {
+        try GoogleTranslator.validateInputLength("Hello world, 你好世界")
+    }
 }
 
 struct SystemDictionaryTests {
@@ -770,6 +864,70 @@ struct TranslationHistoryStoreTests {
         #expect(data.starts(with: Array("%PDF".utf8)))
     }
 
+    @Test
+    func autoSaveDisabledSkipsRecordingAndClearAllDeletesFavoritesToo() throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+
+        let favID = fixture.store.record(
+            sourceText: "hello",
+            translatedText: "你好",
+            sourceLanguage: "en",
+            targetLanguage: "zh-CN",
+            backend: "llm",
+            kind: .translation
+        )
+        fixture.store.toggleFavorite(id: try #require(favID))
+        #expect(fixture.store.totalEntryCount == 1)
+
+        fixture.store.isAutoSaveEnabled = false
+        let skippedID = fixture.store.record(
+            sourceText: "private",
+            translatedText: "隐私",
+            sourceLanguage: "en",
+            targetLanguage: "zh-CN",
+            backend: "llm",
+            kind: .translation
+        )
+        #expect(skippedID == nil)
+        #expect(fixture.store.totalEntryCount == 1)
+
+        fixture.store.clearAll()
+        #expect(fixture.store.totalEntryCount == 0)
+        #expect(fixture.store.favoriteEntryCount == 0)
+    }
+
+    @Test
+    func asyncExportAndImportWorkOffMainThread() async throws {
+        let fixture = try makeFixture()
+        defer { fixture.cleanup() }
+
+        fixture.store.record(
+            sourceText: "async",
+            translatedText: "异步",
+            sourceLanguage: "en",
+            targetLanguage: "zh-CN",
+            backend: "llm",
+            kind: .translation
+        )
+
+        let jsonURL = fixture.directoryURL.appendingPathComponent("async.json")
+        let count = try await fixture.store.exportEntriesAsync(
+            favoritesOnly: false,
+            format: .json,
+            to: jsonURL
+        )
+        #expect(count == 1)
+
+        fixture.store.clearAll()
+        #expect(fixture.store.totalEntryCount == 0)
+
+        let result = try await fixture.store.importEntriesAsync(from: jsonURL)
+        #expect(result.acceptedCount == 1)
+        #expect(result.addedCount == 1)
+        #expect(fixture.store.totalEntryCount == 1)
+    }
+
     private func makeFixture(maxRecentItems: Int = 500, pageSize: Int = 100) throws -> HistoryStoreFixture {
         let directoryURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("AutoTranslatorHistoryTests-\(UUID().uuidString)", isDirectory: true)
@@ -899,6 +1057,19 @@ struct LRUCacheTests {
 
         #expect(cache.value(forKey: "a") == 2)
         #expect(cache.value(forKey: "b") == 3)
+    }
+
+    @Test
+    func removeValueDropsEntryAndReclaimsCost() {
+        let cache = LRUCache<String, Int>(capacity: 10, totalCostLimit: 100)
+        cache.setValue(1, forKey: "a", cost: 60)
+        cache.setValue(2, forKey: "b", cost: 30)
+        #expect(cache.removeValue(forKey: "a") == 1)
+        #expect(cache.value(forKey: "a") == nil)
+        cache.setValue(3, forKey: "c", cost: 60)
+        // 删除 a 后剩余总成本 30 + 60 = 90 <= 100，b 不应被淘汰。
+        #expect(cache.value(forKey: "b") == 2)
+        #expect(cache.value(forKey: "c") == 3)
     }
 }
 
@@ -1056,5 +1227,147 @@ struct FloatingWindowViewModelTests {
         #expect(ids.contains(TranslationBackend.llm))
         #expect(ids.contains(TranslationBackend.google))
         #expect(ids.contains(TranslationBackend.apple) == TranslationBackend.isAppleAvailable)
+    }
+}
+
+struct SpeechServiceTests {
+    @Test
+    func normalizesDeepSeekTTSEndpoints() {
+        #expect(SpeechService.normalizeEndpoint("") == "https://api.deepseek.com/v1/tools/tts")
+        #expect(SpeechService.normalizeEndpoint("https://api.deepseek.com") == "https://api.deepseek.com/v1/tools/tts")
+        #expect(SpeechService.normalizeEndpoint("https://api.deepseek.com/v1/") == "https://api.deepseek.com/v1/tools/tts")
+        #expect(SpeechService.normalizeEndpoint("https://api.deepseek.com/v1/tools/tts") == "https://api.deepseek.com/v1/tools/tts")
+        #expect(SpeechService.normalizeEndpoint("https://proxy.example.com/v1") == "https://proxy.example.com/v1/tools/tts")
+        #expect(SpeechService.normalizeEndpoint("https://proxy.example.com/custom/tts") == "https://proxy.example.com/custom/tts")
+    }
+
+    @Test
+    func clearsLegacyDashScopeAndMiniMaxDefaults() {
+        #expect(SpeechService.normalizedStoredVoice("longanyang") == "")
+        #expect(SpeechService.normalizedStoredVoice("male-qn-qingse") == "")
+        #expect(SpeechService.normalizedStoredVoice("stella") == "stella")
+        #expect(SpeechService.normalizedStoredVoice("tide") == "tide")
+
+        #expect(SpeechService.normalizedStoredModel("cosyvoice-v3-flash") == "")
+        #expect(SpeechService.normalizedStoredModel("MiniMax/speech-2.8-turbo") == "")
+
+        #expect(SpeechService.normalizedStoredEndpoint("https://dashscope.aliyuncs.com/api/v1/services/audio/tts/SpeechSynthesizer") == "")
+        #expect(SpeechService.normalizedStoredEndpoint("https://example.com/api/v1/services/aigc/multimodal-generation/generation") == "")
+        #expect(SpeechService.normalizedStoredEndpoint("https://api.deepseek.com/v1/tools/tts") == "https://api.deepseek.com/v1/tools/tts")
+    }
+
+    @Test
+    func buildsDeepSeekTTSRequestWithVoiceAndNoModel() throws {
+        let endpoint = try #require(URL(string: "https://api.deepseek.com/v1/tools/tts"))
+        let request = try SpeechService.speechRequest(
+            input: "Hello DeepSeek",
+            apiKey: "sk-test-tts",
+            endpoint: endpoint,
+            voice: "tide",
+            format: "wav"
+        )
+
+        #expect(request.httpMethod == "POST")
+        #expect(request.url == endpoint)
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer sk-test-tts")
+        #expect(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+
+        let bodyData = try #require(request.httpBody)
+        let json = try #require(JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        #expect(json["text"] as? String == "Hello DeepSeek")
+        #expect(json["voice_id"] as? String == "tide")
+        #expect(json["format"] as? String == "wav")
+        #expect(json["filter_markdown"] as? Bool == true)
+        #expect(json["model"] == nil)
+    }
+
+    @Test
+    func cacheKeyDistinguishesVoiceFormatAndEndpoint() {
+        let stella = SpeechService.audioCacheKey(
+            endpoint: "https://api.deepseek.com/v1/tools/tts",
+            voice: "stella",
+            format: "wav",
+            input: "hello"
+        )
+        let tide = SpeechService.audioCacheKey(
+            endpoint: "https://api.deepseek.com/v1/tools/tts",
+            voice: "tide",
+            format: "wav",
+            input: "hello"
+        )
+        let pcm = SpeechService.audioCacheKey(
+            endpoint: "https://api.deepseek.com/v1/tools/tts",
+            voice: "stella",
+            format: "pcm",
+            input: "hello"
+        )
+        #expect(stella != tide)
+        #expect(stella != pcm)
+    }
+
+    @Test
+    func splitsLongChineseInputByWeightedBilledCharacters() {
+        let sentence = String(repeating: "汉", count: 1200) + "。"
+        let longText = sentence + sentence // 2402 chars, 4802 billed chars (> 3500)
+        let segments = SpeechService.splitIntoSpeechSegments(longText)
+
+        #expect(segments.count == 2)
+        #expect(segments.allSatisfy { SpeechService.billedCharCount($0) <= 3500 })
+        #expect(SpeechService.splitIntoSpeechSegments("你好，世界。") == ["你好，世界。"])
+    }
+
+    @Test
+    func streamingWAVParserHandlesSplitHeadersAndStreamingDataSizes() throws {
+        var wavHeader = Data()
+        wavHeader.append(contentsOf: "RIFF".utf8)
+        wavHeader.append(contentsOf: [0xff, 0xff, 0xff, 0xff]) // streaming unknown RIFF size
+        wavHeader.append(contentsOf: "WAVE".utf8)
+        wavHeader.append(contentsOf: "fmt ".utf8)
+        wavHeader.append(contentsOf: [16, 0, 0, 0]) // fmt size = 16
+        wavHeader.append(contentsOf: [1, 0]) // PCM = 1
+        wavHeader.append(contentsOf: [1, 0]) // mono = 1
+        wavHeader.append(contentsOf: [0xc0, 0x5d, 0x00, 0x00]) // 24000 Hz
+        wavHeader.append(contentsOf: [0x80, 0xbb, 0x00, 0x00]) // byte rate 48000
+        wavHeader.append(contentsOf: [2, 0]) // blockAlign = 2
+        wavHeader.append(contentsOf: [16, 0]) // bitsPerSample = 16
+        wavHeader.append(contentsOf: "LIST".utf8)
+        wavHeader.append(contentsOf: [4, 0, 0, 0]) // 4-byte metadata chunk
+        wavHeader.append(contentsOf: [1, 2, 3, 4])
+        wavHeader.append(contentsOf: "data".utf8)
+        wavHeader.append(contentsOf: [0x00, 0x00, 0x00, 0x00]) // streaming unknown data size = 0
+
+        let pcmSamples = Data([0x01, 0x00, 0x02, 0x00])
+
+        var parser = SpeechService.StreamingWAVParser()
+        var buffer = Data(wavHeader.prefix(20))
+        #expect(try parser.consumeHeader(from: &buffer) == nil)
+
+        buffer.append(wavHeader.dropFirst(20))
+        buffer.append(pcmSamples)
+        let format = try #require(try parser.consumeHeader(from: &buffer))
+        #expect(format == SpeechService.PCMStreamFormat(
+            sampleRate: 24000,
+            channels: 1,
+            bitsPerSample: 16,
+            blockAlign: 2
+        ))
+        #expect(buffer == pcmSamples)
+    }
+
+    @Test
+    func availableVoicesIncludeStellaAndTide() {
+        let ids = SpeechService.availableVoices.map(\.id)
+        #expect(ids == ["stella", "tide"])
+        #expect(SpeechService.defaultVoice == "stella")
+    }
+
+    @Test
+    func systemVoiceLanguageResolvesExplicitHintsAndAutoDetection() {
+        #expect(SpeechService.systemVoiceLanguage(for: "anything", languageHint: "zh-TW") == "zh-TW")
+        #expect(SpeechService.systemVoiceLanguage(for: "anything", languageHint: "ja") == "ja-JP")
+        #expect(SpeechService.systemVoiceLanguage(for: "anything", languageHint: "es") == "es-ES")
+        #expect(SpeechService.systemVoiceLanguage(for: "你好世界", languageHint: "auto") == "zh-CN")
+        #expect(SpeechService.systemVoiceLanguage(for: "こんにちは", languageHint: "auto") == "ja-JP")
+        #expect(SpeechService.systemVoiceLanguage(for: "Hello world", languageHint: "auto") == "en-US")
     }
 }

@@ -4,7 +4,7 @@ import Foundation
 /// 此前用数组维护访问顺序，每次命中都要对全部 key 做线性查找——翻译缓存的
 /// key 携带完整原文，容量 200 时等于每次查缓存做上百次长字符串比较。
 /// 可选地按「成本」（如字节数）设置总量上限，用于约束大对象（音频块）缓存的内存占用。
-final class LRUCache<Key: Hashable, Value> {
+nonisolated final class LRUCache<Key: Hashable, Value>: @unchecked Sendable {
     private final class Node {
         let key: Key
         var value: Value
@@ -66,6 +66,16 @@ final class LRUCache<Key: Hashable, Value> {
             nodes.removeValue(forKey: victim.key)
             totalCost -= victim.cost
         }
+    }
+
+    @discardableResult
+    func removeValue(forKey key: Key) -> Value? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let node = nodes.removeValue(forKey: key) else { return nil }
+        unlink(node)
+        totalCost -= node.cost
+        return node.value
     }
 
     func removeAll() {

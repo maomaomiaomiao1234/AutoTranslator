@@ -25,24 +25,43 @@ enum OverlayComposer {
     // MARK: - 排版
 
     /// 为翻译完成的块计算排版：字号从原文行高出发向下适配到块内放得下。
-    /// - Parameter scale: 图像像素 / 窗口点 的比例（Retina 为 2）。
+    /// - Parameters:
+    ///   - scaleX: 水平像素 / 窗口点比例（Retina 为 2）。
+    ///   - scaleY: 垂直像素 / 窗口点比例（默认与 scaleX 相同，分开传入防边界裁切导致的宽高比偏移）。
     static func layout(blockIndex: Int,
                        block: TextBlock,
                        translatedText: String,
                        style: PatchStyle,
                        scale: CGFloat) -> BlockLayout {
-        let safeScale = max(scale, 0.01)
+        layout(
+            blockIndex: blockIndex,
+            block: block,
+            translatedText: translatedText,
+            style: style,
+            scaleX: scale,
+            scaleY: scale
+        )
+    }
+
+    static func layout(blockIndex: Int,
+                       block: TextBlock,
+                       translatedText: String,
+                       style: PatchStyle,
+                       scaleX: CGFloat,
+                       scaleY: CGFloat) -> BlockLayout {
+        let safeScaleX = max(scaleX, 0.01)
+        let safeScaleY = max(scaleY, 0.01)
         let ptRect = CGRect(
-            x: block.pxRect.minX / safeScale,
-            y: block.pxRect.minY / safeScale,
-            width: block.pxRect.width / safeScale,
-            height: block.pxRect.height / safeScale
+            x: block.pxRect.minX / safeScaleX,
+            y: block.pxRect.minY / safeScaleY,
+            width: block.pxRect.width / safeScaleX,
+            height: block.pxRect.height / safeScaleY
         )
         let alignment = detectAlignment(of: block)
         let fontSize = fittedFontSize(
             for: translatedText,
             in: ptRect.size,
-            startingAt: (block.medianLineHeightPx / safeScale) * 0.8,
+            startingAt: (block.medianLineHeightPx / safeScaleY) * 0.8,
             alignment: alignment
         )
         return BlockLayout(
@@ -138,9 +157,10 @@ enum OverlayComposer {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = context
         // 此时 rep 尚未设置点尺寸，上下文用户空间恒为像素（CTM=单位阵）；
-        // 显式缩放后统一以点坐标绘制，与屏显共用同一几何。
-        let pixelScale = CGFloat(baseImage.width) / imagePtSize.width
-        context.cgContext.scaleBy(x: pixelScale, y: pixelScale)
+        // 显式按 x/y 独立缩放后统一以点坐标绘制，与屏显共用同一几何。
+        let pixelScaleX = CGFloat(baseImage.width) / imagePtSize.width
+        let pixelScaleY = CGFloat(baseImage.height) / imagePtSize.height
+        context.cgContext.scaleBy(x: pixelScaleX, y: pixelScaleY)
 
         let fullRect = CGRect(origin: .zero, size: imagePtSize)
         NSImage(cgImage: baseImage, size: imagePtSize).draw(in: fullRect)

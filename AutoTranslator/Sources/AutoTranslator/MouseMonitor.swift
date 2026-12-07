@@ -16,6 +16,7 @@ final class MouseMonitor {
     private var runLoopSource: CFRunLoopSource?
     private var monitoringRunLoop: CFRunLoop?
     private var mouseDownPoint: CGPoint?
+    private var mouseDownFlags: CGEventFlags = []
     private var mouseDraggedSinceDown = false
     private var dragEventCount = 0
     private var maxDragDistanceSq: Double = 0
@@ -24,6 +25,7 @@ final class MouseMonitor {
 
     weak var delegate: MouseMonitorDelegate?
     var shouldIgnoreMouseSequenceStartingAt: ((CGPoint) -> Bool)?
+    var triggerMode: SelectionTriggerMode = .auto
 
     deinit {
         pendingSelectionWorkItem?.cancel()
@@ -105,10 +107,12 @@ final class MouseMonitor {
             }
             invalidateSelection()
             mouseDownPoint = event.location
+            mouseDownFlags = event.flags
             mouseDraggedSinceDown = false
             dragEventCount = 0
             maxDragDistanceSq = 0
-            ignoresCurrentMouseSequence = shouldIgnoreMouseSequenceStartingAt?(event.location) ?? false
+            ignoresCurrentMouseSequence = triggerMode == .hotkeyOnly
+                || (shouldIgnoreMouseSequenceStartingAt?(event.location) ?? false)
             if ignoresCurrentMouseSequence {
                 AppLog.debug("Selection gesture ignored from mouseDown at \(Self.pointDescription(event.location))")
             }
@@ -146,11 +150,17 @@ final class MouseMonitor {
             let selectionPoint = event.location
             let observedDragEventCount = dragEventCount
             let observedMaxDragDistanceSq = maxDragDistanceSq
+            let combinedFlags = mouseDownFlags.union(event.flags)
             mouseDownPoint = nil
+            mouseDownFlags = []
             mouseDraggedSinceDown = false
             dragEventCount = 0
             maxDragDistanceSq = 0
             ignoresCurrentMouseSequence = false
+            guard matchesTriggerMode(flags: combinedFlags) else {
+                AppLog.debug("Selection gesture skipped by triggerMode=\(triggerMode.rawValue)")
+                return
+            }
             guard isSelectionGesture else {
                 AppLog.debug(
                     "Selection gesture inconclusive on mouseUp: probing AX only clickCount=\(clickCount) dragEvents=\(observedDragEventCount) maxDistanceSq=\(Self.rounded(observedMaxDragDistanceSq)) mouseUpDistanceSq=\(Self.rounded(mouseUpDistanceSq)) thresholdSq=\(Self.rounded(dragThresholdSq))"
@@ -184,10 +194,24 @@ final class MouseMonitor {
         return dx * dx + dy * dy
     }
 
+    private func matchesTriggerMode(flags: CGEventFlags) -> Bool {
+        switch triggerMode {
+        case .auto:
+            return true
+        case .optionKey:
+            return flags.contains(.maskAlternate)
+        case .commandKey:
+            return flags.contains(.maskCommand)
+        case .hotkeyOnly:
+            return false
+        }
+    }
+
     private func invalidateSelection() {
         pendingSelectionWorkItem?.cancel()
         pendingSelectionWorkItem = nil
         mouseDownPoint = nil
+        mouseDownFlags = []
         mouseDraggedSinceDown = false
         dragEventCount = 0
         maxDragDistanceSq = 0

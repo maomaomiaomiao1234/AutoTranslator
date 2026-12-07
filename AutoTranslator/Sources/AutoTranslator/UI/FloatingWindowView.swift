@@ -16,6 +16,11 @@ enum FloatingPresentation {
     }
 }
 
+enum SpeechTarget: Equatable {
+    case source
+    case destination
+}
+
 final class FloatingWindowViewModel: ObservableObject {
     @Published var sourceText = ""
     @Published var destText = ""
@@ -31,6 +36,7 @@ final class FloatingWindowViewModel: ObservableObject {
     @Published var appearanceVersion = 0
     @Published var sourceCardHeight: CGFloat = SOURCE_CARD_MIN_HEIGHT
     @Published var speechState: SpeechPlaybackState = .idle
+    @Published var activeSpeechTarget: SpeechTarget?
     @Published var windowMode: FloatingWindowMode = .standard
     @Published var isFavorite = false
     @Published var canFavorite = false
@@ -41,6 +47,8 @@ final class FloatingWindowViewModel: ObservableObject {
     var onCopySource: (() -> Void)?
     var onCopyDest: (() -> Void)?
     var onSpeakSource: (() -> Void)?
+    var onSpeakDest: (() -> Void)?
+    var onStopSpeech: (() -> Void)?
     var onToggleBackend: (() -> Void)?
     var onSelectBackend: ((String) -> Void)?
     var onScreenshotTranslation: (() -> Void)?
@@ -58,6 +66,8 @@ final class FloatingWindowViewModel: ObservableObject {
     var onSubmitSource: (() -> Void)?
     /// 用户在原文框内编辑文本时同步到窗口侧（保持复制/朗读读到最新文本）。
     var onSourceEdited: ((String) -> Void)?
+    /// 双击右下角缩放指示器恢复自动高度。
+    var onResetManualHeight: (() -> Void)?
 
     var availableBackends: [(id: String, name: String)] {
         var items: [(id: String, name: String)] = [
@@ -119,12 +129,23 @@ final class FloatingWindowViewModel: ObservableObject {
 
     var canCopySource: Bool { !sourceText.isEmpty }
     var canSpeakSource: Bool { !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    var canSpeakDest: Bool {
+        !copyableDestText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !isAwaitingTranslation
+            && state != .error
+    }
     var canSubmitSource: Bool { !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var isSpeechBusy: Bool { speechState == .preparing }
+    var isSpeechActive: Bool { speechState == .preparing || speechState == .playing }
     var canCopyDest: Bool { !destText.isEmpty && !isAwaitingTranslation }
     var canRefresh: Bool { !sourceText.isEmpty }
     var canSwap: Bool { selectedSource != "自动检测" }
     var canToggleBackend: Bool { presentation == .translation }
+
+    func speechState(for target: SpeechTarget) -> SpeechPlaybackState {
+        guard activeSpeechTarget == target else { return .idle }
+        return speechState
+    }
 
     /// 词典结果是否就绪（切换到词典排版而非纯译文展示）。
     var isDictionaryResult: Bool {
@@ -230,6 +251,9 @@ struct FloatingWindowView: View {
             ResizeGrip()
                 .padding(.trailing, AppUI.Space.s)
                 .padding(.bottom, AppUI.Space.s)
+                .onTapGesture(count: 2) {
+                    model.onResetManualHeight?()
+                }
         }
     }
 
@@ -357,7 +381,7 @@ struct FloatingWindowView: View {
                     .disabled(!model.canCopySource)
                     .opacity(model.canCopySource ? 1 : 0.32)
 
-                speakButton(size: 22)
+                speakButton(target: .source, size: 22)
 
                 Button { model.onSubmitSource?() } label: {
                     Image(systemName: "arrow.turn.down.left")
@@ -631,6 +655,8 @@ struct FloatingWindowView: View {
                 .disabled(!model.canCopyDest)
                 .opacity(model.canCopyDest ? 1 : 0.32)
 
+                speakButton(target: .destination, size: 24)
+
                 Button {
                     withAnimation(.spring(response: 0.45, dampingFraction: 0.7)) {
                         refreshRotationAngle += 360
@@ -769,6 +795,25 @@ struct FloatingWindowView: View {
             Spacer(minLength: AppUI.Space.s)
 
             HStack(spacing: 2) {
+                if model.state == .error {
+                    Button {
+                        withAnimation(.spring(response: 0.45, dampingFraction: 0.7)) {
+                            refreshRotationAngle += 360
+                        }
+                        model.onRefresh?()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .rotationEffect(.degrees(refreshRotationAngle))
+                    }
+                    .buttonStyle(GhostIconButtonStyle(
+                        tint: AppUI.accent,
+                        size: MINIMAL_TOOLBAR_BUTTON_SIZE
+                    ))
+                    .disabled(!model.canRefresh)
+                    .help("重新翻译")
+                    .accessibilityLabel("重新翻译")
+                }
+
                 CopyFeedbackButton(
                     textToCopy: { model.copyableDestText },
                     size: MINIMAL_TOOLBAR_BUTTON_SIZE,
@@ -778,7 +823,7 @@ struct FloatingWindowView: View {
                 .disabled(!model.canCopyDest)
                 .opacity(model.canCopyDest ? 1 : 0.30)
 
-                speakButton(size: MINIMAL_TOOLBAR_BUTTON_SIZE, inactiveOpacity: 0.30)
+                speakButton(target: .source, size: MINIMAL_TOOLBAR_BUTTON_SIZE, inactiveOpacity: 0.30)
 
                 favoriteButton(size: MINIMAL_TOOLBAR_BUTTON_SIZE, inactiveOpacity: 0.30)
 
@@ -842,20 +887,44 @@ struct FloatingWindowView: View {
 
     // MARK: - Shared Action Buttons
 
-    private func speakButton(size: CGFloat, inactiveOpacity: Double = 0.32) -> some View {
-        Button { model.onSpeakSource?() } label: {
-            speechButtonLabel
+    private func speakButton(target: SpeechTarget, size: CGFloat, inactiveOpacity: Double = 0.32) -> some View {
+        let state = model.speechState(for: target)
+        let isActiveForTarget = state == .preparing || state == .playing
+        let canSpeak = target == .source ? model.canSpeakSource : model.canSpeakDest
+        let helpPrefix = target == .source ? "原文" : "译文"
+        let helpText: String
+        switch state {
+        case .idle:
+            helpText = "朗读\(helpPrefix)"
+        case .preparing:
+            helpText = "正在生成语音（点击停止）"
+        case .playing:
+            helpText = "正在播放（点击停止）"
+        case .failed:
+            helpText = "发音失败，点击重试"
+        }
+
+        return Button {
+            if isActiveForTarget {
+                model.onStopSpeech?()
+            } else if target == .source {
+                model.onSpeakSource?()
+            } else {
+                model.onSpeakDest?()
+            }
+        } label: {
+            speechButtonLabel(for: state)
         }
         .buttonStyle(GhostIconButtonStyle(
-            tint: speechButtonTint,
-            activeBackground: speechButtonBackground,
+            tint: speechButtonTint(for: state),
+            activeBackground: speechButtonBackground(for: state),
             size: size,
-            isActive: model.speechState != .idle
+            isActive: state != .idle
         ))
-        .disabled(!model.canSpeakSource || model.isSpeechBusy)
-        .opacity(model.canSpeakSource ? 1 : inactiveOpacity)
-        .help(model.speechState.helpText)
-        .accessibilityLabel(model.speechState.helpText)
+        .disabled(!canSpeak && !isActiveForTarget)
+        .opacity(canSpeak || isActiveForTarget ? 1 : inactiveOpacity)
+        .help(helpText)
+        .accessibilityLabel(helpText)
     }
 
     private func favoriteButton(size: CGFloat, inactiveOpacity: Double = 0.32) -> some View {
@@ -875,20 +944,23 @@ struct FloatingWindowView: View {
     }
 
     @ViewBuilder
-    private var speechButtonLabel: some View {
-        if model.speechState == .preparing {
+    private func speechButtonLabel(for state: SpeechPlaybackState) -> some View {
+        if state == .preparing {
             ProgressView()
                 .controlSize(.small)
                 .scaleEffect(0.55)
                 .frame(width: 14, height: 14)
+        } else if state == .playing {
+            Image(systemName: "stop.fill")
+                .font(.system(size: 9.5, weight: .semibold))
         } else {
-            Image(systemName: model.speechState.buttonSymbol)
+            Image(systemName: state.buttonSymbol)
                 .symbolRenderingMode(.hierarchical)
         }
     }
 
-    private var speechButtonTint: Color {
-        switch model.speechState {
+    private func speechButtonTint(for state: SpeechPlaybackState) -> Color {
+        switch state {
         case .idle:
             return AppUI.textSecondary
         case .preparing, .playing:
@@ -898,8 +970,8 @@ struct FloatingWindowView: View {
         }
     }
 
-    private var speechButtonBackground: Color {
-        switch model.speechState {
+    private func speechButtonBackground(for state: SpeechPlaybackState) -> Color {
+        switch state {
         case .idle:
             return .clear
         case .preparing, .playing:

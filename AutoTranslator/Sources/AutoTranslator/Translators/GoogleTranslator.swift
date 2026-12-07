@@ -17,13 +17,33 @@ final class GoogleTranslator: TranslatorProtocol {
     }
 
     /// 非官方接口通过 GET 查询串携带原文，URL 过长会被服务端拒绝；
-    /// 超限时直接给出明确错误，而不是让用户看到晦涩的 4xx。
-    private static let maxInputLength = 1800
+    /// 同时校验字符数与编码后查询串字节数（汉字 percent-encode 后膨胀约 9 倍），
+    /// 超限时直接给出明确错误，而不是让用户看到晦涩的 414/4xx。
+    nonisolated static let maxInputLength = 1800
+    nonisolated static let maxEncodedQueryBytes = 7500
+
+    nonisolated static func validateInputLength(_ text: String,
+                                                source: String = "auto",
+                                                target: String = "zh-CN") throws {
+        guard text.count <= maxInputLength else {
+            throw RuntimeError("文本过长（\(text.count) 字符）：谷歌后端单次最多约 \(maxInputLength) 字符")
+        }
+        var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
+        components.queryItems = [
+            URLQueryItem(name: "client", value: "gtx"),
+            URLQueryItem(name: "sl", value: source),
+            URLQueryItem(name: "tl", value: target),
+            URLQueryItem(name: "dt", value: "t"),
+            URLQueryItem(name: "q", value: text),
+        ]
+        if let encodedBytes = components.percentEncodedQuery?.utf8.count,
+           encodedBytes > maxEncodedQueryBytes {
+            throw RuntimeError("文本编码后过长（\(encodedBytes) 字节）：谷歌后端 GET 请求长度受限，请缩短文本或切换大模型/系统翻译")
+        }
+    }
 
     func translate(_ text: String) async throws -> String {
-        guard text.count <= Self.maxInputLength else {
-            throw RuntimeError("文本过长（\(text.count) 字符）：谷歌后端单次最多约 \(Self.maxInputLength) 字符")
-        }
+        try Self.validateInputLength(text, source: source, target: target)
         var components = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
         components.queryItems = [
             URLQueryItem(name: "client", value: "gtx"),

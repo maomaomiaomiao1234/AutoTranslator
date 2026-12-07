@@ -108,6 +108,41 @@ struct TextBlockGrouperTests {
         #expect(blocks.count == 1)
         #expect(blocks[0].text == "first second")
     }
+
+    @Test
+    func multiColumnMultiRowLayoutClustersEachColumnIntoItsOwnBlock() {
+        // 经典双栏交错排版：旧链式比较会拆成 4 个单行碎块，并查集聚类应聚成左右 2 块。
+        let lines = [
+            line("Left line one", x: 0, y: 0, w: 180, h: 20),
+            line("Right line one", x: 320, y: 0, w: 180, h: 20),
+            line("Left line two", x: 0, y: 26, w: 170, h: 20),
+            line("Right line two", x: 320, y: 26, w: 170, h: 20),
+        ]
+        let blocks = TextBlockGrouper.group(lines: lines)
+        #expect(blocks.count == 2)
+        #expect(blocks.map(\.text).contains("Left line one Left line two"))
+        #expect(blocks.map(\.text).contains("Right line one Right line two"))
+    }
+}
+
+@MainActor
+struct OverlayPinGeometryTests {
+    @Test
+    func placesStripBelowWhenRoomExistsAndAboveNearBottom() {
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let centerImage = NSRect(x: 400, y: 300, width: 300, height: 200)
+        let below = OverlayTranslationController.pinGeometry(imageRect: centerImage, visibleFrame: visible)
+        #expect(below.placement == .below)
+
+        let bottomImage = NSRect(x: 400, y: 5, width: 300, height: 200)
+        let above = OverlayTranslationController.pinGeometry(imageRect: bottomImage, visibleFrame: visible)
+        #expect(above.placement == .above)
+
+        let fullHeight = NSRect(x: 400, y: 0, width: 300, height: 900)
+        let inside = OverlayTranslationController.pinGeometry(imageRect: fullHeight, visibleFrame: visible)
+        #expect(inside.placement == .inside)
+        #expect(inside.stripWidth >= 120)
+    }
 }
 
 // MARK: - 取色采样

@@ -8,12 +8,15 @@ protocol PreferencesWindowControllerDelegate: AnyObject {
         srcLang: String,
         destLang: String,
         theme: Theme,
-        floatingWindowMode: FloatingWindowMode
+        floatingWindowMode: FloatingWindowMode,
+        globalHotKeysEnabled: Bool
     )
     func preferencesCurrentSourceLang() -> String
     func preferencesCurrentDestLang() -> String
     func preferencesCurrentTheme() -> Theme
     func preferencesCurrentFloatingWindowMode() -> FloatingWindowMode
+    func preferencesCurrentTriggerMode() -> SelectionTriggerMode
+    func preferencesCurrentIgnoredBundleIDs() -> [String]
 }
 
 final class PreferencesWindowController: NSWindowController {
@@ -45,7 +48,6 @@ final class PreferencesWindowController: NSWindowController {
 
         super.init(window: window)
         window.contentView = hostingView
-        reloadRootView()
     }
 
     required init?(coder: NSCoder) {
@@ -58,7 +60,6 @@ final class PreferencesWindowController: NSWindowController {
     }
 
     func showAndFocus() {
-        reloadRootViewIfNeeded()
         NSApp.activate(ignoringOtherApps: true)
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
@@ -83,50 +84,46 @@ final class PreferencesWindowController: NSWindowController {
     }
 
     private static func makeSnapshot(prefDelegate: PreferencesWindowControllerDelegate?) -> PreferencesSnapshot {
-        let backend = ConfigStore.shared.get(.backend) ?? "llm"
-        let apiKey = ConfigStore.shared.get(.deepseekKey)
-            ?? ConfigStore.shared.get(.llmKey)
-            ?? ConfigStore.shared.get(.dashscopeKey)
+        let backend = ConfigStore.shared.resolvedValue(for: .backend) ?? "llm"
+        let apiKey = ConfigStore.shared.resolvedValue(for: .llmKey)
+            ?? ConfigStore.shared.resolvedValue(for: .deepseekKey)
+            ?? ConfigStore.shared.resolvedValue(for: .dashscopeKey)
             ?? ""
-        let model = ConfigStore.shared.get(.llmModel)
-            ?? ProcessInfo.processInfo.environment["LLM_MODEL"]
-            ?? ""
-        let baseURL = ConfigStore.shared.get(.llmBaseURL)
-            ?? ProcessInfo.processInfo.environment["LLM_BASE_URL"]
-            ?? ""
-        let ttsApiKey = ConfigStore.shared.get(.ttsKey)
-            ?? ProcessInfo.processInfo.environment["TTS_API_KEY"]
-            ?? ""
-        let ttsAutoPlay = Self.boolValue(
-            ConfigStore.shared.get(.ttsAutoPlay)
-                ?? ProcessInfo.processInfo.environment["TTS_AUTO_PLAY"]
+        let model = ConfigStore.shared.resolvedValue(for: .llmModel) ?? ""
+        let baseURL = ConfigStore.shared.resolvedValue(for: .llmBaseURL) ?? ""
+        let ttsApiKey = ConfigStore.shared.resolvedValue(for: .ttsKey) ?? ""
+        let ttsAutoPlay = Self.boolValue(ConfigStore.shared.resolvedValue(for: .ttsAutoPlay))
+        let ttsSystemFallback = Self.boolValue(
+            ConfigStore.shared.resolvedValue(for: .ttsSystemFallback),
+            defaultValue: true
         )
-        let ttsModel = SpeechService.normalizedStoredModel(
-            ConfigStore.shared.get(.ttsModel)
-                ?? ProcessInfo.processInfo.environment["TTS_MODEL"]
-        )
-        let ttsVoice = SpeechService.normalizedStoredVoice(
-            ConfigStore.shared.get(.ttsVoice)
-                ?? ProcessInfo.processInfo.environment["TTS_VOICE"]
-        )
-        let ttsBaseURL = SpeechService.normalizedStoredEndpoint(
-            ConfigStore.shared.get(.ttsBaseURL)
-                ?? ProcessInfo.processInfo.environment["TTS_BASE_URL"]
-        )
+        let rawTTSVoice = SpeechService.normalizedStoredVoice(ConfigStore.shared.resolvedValue(for: .ttsVoice))
+        let ttsVoice = rawTTSVoice.isEmpty ? SpeechService.defaultVoice : rawTTSVoice
+        let ttsBaseURL = SpeechService.normalizedStoredEndpoint(ConfigStore.shared.resolvedValue(for: .ttsBaseURL))
         let source = prefDelegate?.preferencesCurrentSourceLang()
-            ?? ConfigStore.shared.get(.srcLang)
+            ?? ConfigStore.shared.resolvedValue(for: .srcLang)
             ?? Languages.defaultSourceCode
         let target = prefDelegate?.preferencesCurrentDestLang()
-            ?? ConfigStore.shared.get(.destLang)
+            ?? ConfigStore.shared.resolvedValue(for: .destLang)
             ?? Languages.defaultTargetCode
         let theme = prefDelegate?.preferencesCurrentTheme()
-            ?? Theme.from(rawValue: ConfigStore.shared.get(.theme))
+            ?? Theme.from(rawValue: ConfigStore.shared.resolvedValue(for: .theme))
         let floatingWindowMode = prefDelegate?.preferencesCurrentFloatingWindowMode()
-            ?? FloatingWindowMode.from(rawValue: ConfigStore.shared.get(.floatingWindowMode))
-        // 默认开启：只有显式配置为 0/false/no/off 时才视为关闭（与 AppController 读取逻辑一致）。
+            ?? FloatingWindowMode.from(rawValue: ConfigStore.shared.resolvedValue(for: .floatingWindowMode))
         let clipboardFallback = Self.boolValue(
-            ConfigStore.shared.get(.clipboardFallback)
-                ?? ProcessInfo.processInfo.environment["CLIPBOARD_FALLBACK"],
+            ConfigStore.shared.resolvedValue(for: .clipboardFallback),
+            defaultValue: true
+        )
+        let triggerMode = prefDelegate?.preferencesCurrentTriggerMode()
+            ?? SelectionTriggerMode.from(rawValue: ConfigStore.shared.resolvedValue(for: .selectionTriggerMode))
+        let ignoredBundleIDs = prefDelegate?.preferencesCurrentIgnoredBundleIDs()
+            ?? IgnoredBundleIDsCodec.parse(ConfigStore.shared.resolvedValue(for: .ignoredBundleIDs))
+        let globalHotKeysEnabled = Self.boolValue(
+            ConfigStore.shared.resolvedValue(for: .globalHotKeysEnabled),
+            defaultValue: true
+        )
+        let historyAutoSave = Self.boolValue(
+            ConfigStore.shared.resolvedValue(for: .historyAutoSave),
             defaultValue: true
         )
 
@@ -137,14 +134,19 @@ final class PreferencesWindowController: NSWindowController {
             baseURL: baseURL,
             ttsApiKey: ttsApiKey,
             ttsAutoPlay: ttsAutoPlay,
-            ttsModel: ttsModel,
+            ttsSystemFallback: ttsSystemFallback,
             ttsVoice: ttsVoice,
             ttsBaseURL: ttsBaseURL,
             sourceLang: Languages.nameByCode[source] == nil ? Languages.defaultSourceCode : source,
             targetLang: (target == "auto" || Languages.nameByCode[target] == nil) ? Languages.defaultTargetCode : target,
             theme: theme,
             floatingWindowMode: floatingWindowMode,
-            clipboardFallback: clipboardFallback
+            clipboardFallback: clipboardFallback,
+            selectionTriggerMode: triggerMode,
+            ignoredBundleIDsText: ignoredBundleIDs.joined(separator: "\n"),
+            globalHotKeysEnabled: globalHotKeysEnabled,
+            historyAutoSave: historyAutoSave,
+            launchAtLogin: LaunchAtLoginManager.isEnabled
         )
     }
 
@@ -173,6 +175,9 @@ final class PreferencesWindowController: NSWindowController {
     }
 
     private func save(_ payload: PreferencesSavePayload) {
+        let ignoredEncoded = IgnoredBundleIDsCodec.encode(
+            IgnoredBundleIDsCodec.parse(payload.ignoredBundleIDsText)
+        )
         var updates: [ConfigStore.Key: String?] = [
             .backend: payload.backend,
             .srcLang: payload.sourceLang,
@@ -182,32 +187,45 @@ final class PreferencesWindowController: NSWindowController {
             .llmBaseURL: payload.baseURL,
             .ttsKey: payload.ttsApiKey,
             .ttsAutoPlay: payload.ttsAutoPlay ? "true" : nil,
-            .ttsModel: payload.ttsModel,
+            .ttsSystemFallback: payload.ttsSystemFallback ? nil : "false",
+            .ttsModel: nil,
             .ttsVoice: payload.ttsVoice,
             .ttsBaseURL: payload.ttsBaseURL,
             .floatingWindowMode: payload.floatingWindowMode.rawValue,
-            // 默认开启，故仅在关闭时落盘；开启时删除键保持 config.json 精简。
             .clipboardFallback: payload.clipboardFallback ? nil : "false",
+            .selectionTriggerMode: payload.selectionTriggerMode == .auto ? nil : payload.selectionTriggerMode.rawValue,
+            .ignoredBundleIDs: ignoredEncoded,
+            .globalHotKeysEnabled: payload.globalHotKeysEnabled ? nil : "false",
+            .historyAutoSave: payload.historyAutoSave ? nil : "false",
         ]
 
+        // 统一写入通用槽位 LLM_API_KEY，不再把同一把 Key 同时塞进三个槽位互相覆盖；
+        // 仅在用户主动清空时一并清理旧槽位，避免清空后回读出遗留 Key。
         if let apiKey = payload.apiKey {
-            updates[.deepseekKey] = apiKey
             updates[.llmKey] = apiKey
-            updates[.dashscopeKey] = apiKey
         } else {
-            updates[.deepseekKey] = nil
             updates[.llmKey] = nil
+            updates[.deepseekKey] = nil
             updates[.dashscopeKey] = nil
         }
 
         ConfigStore.shared.update(updates)
+        TranslationHistoryStore.shared.setAutoSaveEnabled(payload.historyAutoSave)
+        if LaunchAtLoginManager.isAvailable, payload.launchAtLogin != LaunchAtLoginManager.isEnabled {
+            do {
+                try LaunchAtLoginManager.setEnabled(payload.launchAtLogin)
+            } catch {
+                AppLog.error("更新开机自启状态失败: \(error.localizedDescription)")
+            }
+        }
         prefDelegate?.preferencesDidSave(
             backend: payload.backend,
             apiKey: payload.apiKey,
             srcLang: payload.sourceLang,
             destLang: payload.targetLang,
             theme: payload.theme,
-            floatingWindowMode: payload.floatingWindowMode
+            floatingWindowMode: payload.floatingWindowMode,
+            globalHotKeysEnabled: payload.globalHotKeysEnabled
         )
         isRootViewLoaded = false
     }

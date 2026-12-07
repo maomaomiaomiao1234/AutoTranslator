@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import UniformTypeIdentifiers
 
-enum HistoryExportError: LocalizedError {
+nonisolated enum HistoryExportError: LocalizedError {
     case pdfRenderingFailed
 
     var errorDescription: String? {
@@ -14,13 +14,13 @@ enum HistoryExportError: LocalizedError {
 }
 
 /// 一次导出的上下文信息，用于各格式的文档头（导出时间、范围说明）。
-nonisolated struct HistoryExportContext {
+nonisolated struct HistoryExportContext: Sendable {
     var favoritesOnly = false
     var generatedAt = Date()
 }
 
 /// 翻译历史/收藏的导出格式。`json` 保留用于「导入」回填，其余为人类可读格式。
-enum HistoryExportFormat: String, CaseIterable, Identifiable {
+nonisolated enum HistoryExportFormat: String, CaseIterable, Identifiable, Sendable {
     case markdown
     case html
     case pdf
@@ -80,15 +80,14 @@ enum HistoryExportFormat: String, CaseIterable, Identifiable {
     }
 }
 
-/// 将历史条目渲染为各种可读格式。Markdown/HTML 为纯字符串生成，便于单测；
-/// PDF 依赖 AppKit 文本排版组件。均在主线程执行（工程默认 MainActor 隔离，
-/// 且条目的展示辅助属性为主线程隔离）。
+/// 将历史条目渲染为各种可读格式。Markdown/HTML 为纯字符串生成，可在后台线程执行；
+/// PDF 依赖 AppKit 文本排版组件，在主线程执行。
 enum HistoryExportRenderer {
 
     // MARK: - Markdown
 
-    static func markdown(for entries: [TranslationHistoryEntry],
-                         context: HistoryExportContext = HistoryExportContext()) -> String {
+    nonisolated static func markdown(for entries: [TranslationHistoryEntry],
+                                     context: HistoryExportContext = HistoryExportContext()) -> String {
         let formatter = makeDateFormatter()
         var lines: [String] = []
         lines.append("# AutoTranslator 翻译历史")
@@ -132,8 +131,8 @@ enum HistoryExportRenderer {
 
     // MARK: - HTML
 
-    static func html(for entries: [TranslationHistoryEntry],
-                     context: HistoryExportContext = HistoryExportContext()) -> String {
+    nonisolated static func html(for entries: [TranslationHistoryEntry],
+                                 context: HistoryExportContext = HistoryExportContext()) -> String {
         let formatter = makeDateFormatter()
         var summary = "共 \(entries.count) 条记录 · 导出于 \(formatter.string(from: context.generatedAt))"
         if context.favoritesOnly {
@@ -243,7 +242,7 @@ enum HistoryExportRenderer {
 
     // MARK: - Helpers
 
-    static func makeDateFormatter() -> DateFormatter {
+    nonisolated static func makeDateFormatter() -> DateFormatter {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateFormat = "yyyy-MM-dd HH:mm"
@@ -251,7 +250,7 @@ enum HistoryExportRenderer {
     }
 
     /// 转义 Markdown 行内结构字符，避免原文内容破坏排版。反斜杠须最先替换。
-    private static func escapeMarkdownInline(_ text: String) -> String {
+    nonisolated private static func escapeMarkdownInline(_ text: String) -> String {
         var result = text.replacingOccurrences(of: "\\", with: "\\\\")
         for character in ["`", "*", "_", "[", "]", "<", ">", "#", "|"] {
             result = result.replacingOccurrences(of: character, with: "\\\(character)")
@@ -260,7 +259,7 @@ enum HistoryExportRenderer {
     }
 
     /// 将多行文本转为 Markdown 引用块，逐行加 `> ` 前缀并转义。
-    private static func markdownBlockquote(_ text: String) -> String {
+    nonisolated private static func markdownBlockquote(_ text: String) -> String {
         let lines = text.components(separatedBy: "\n")
         return lines
             .map { "> " + escapeMarkdownInline($0) }
@@ -268,7 +267,7 @@ enum HistoryExportRenderer {
     }
 
     /// HTML 实体转义。`&` 须最先替换。换行由 CSS `white-space: pre-wrap` 保留。
-    private static func escapeHTML(_ text: String) -> String {
+    nonisolated private static func escapeHTML(_ text: String) -> String {
         var result = text.replacingOccurrences(of: "&", with: "&amp;")
         result = result.replacingOccurrences(of: "<", with: "&lt;")
         result = result.replacingOccurrences(of: ">", with: "&gt;")

@@ -5,9 +5,15 @@ final class HistoryWindowController: NSWindowController, NSWindowDelegate {
     private let hostingView: NSHostingView<TranslationHistoryView>
     private let store: TranslationHistoryStore
 
-    init(store: TranslationHistoryStore) {
+    init(store: TranslationHistoryStore,
+         onSpeakText: @escaping (_ text: String, _ languageHint: String) -> Void = { _, _ in },
+         onOpenInFloatingWindow: @escaping (_ sourceText: String) -> Void = { _ in }) {
         self.store = store
-        let rootView = TranslationHistoryView(store: store)
+        let rootView = TranslationHistoryView(
+            store: store,
+            onSpeakText: onSpeakText,
+            onOpenInFloatingWindow: onOpenInFloatingWindow
+        )
         hostingView = NSHostingView(rootView: rootView)
 
         let window = NSWindow(

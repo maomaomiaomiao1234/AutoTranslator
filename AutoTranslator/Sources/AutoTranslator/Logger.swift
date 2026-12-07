@@ -1,6 +1,12 @@
 import Foundation
+import OSLog
 
 enum AppLog {
+    nonisolated private static let osLogger = os.Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "com.whang1234.AutoTranslator",
+        category: "AutoTranslator"
+    )
+
     nonisolated static let isDebugEnabled: Bool = {
 #if DEBUG_LOG
         return true
@@ -12,14 +18,18 @@ enum AppLog {
 
     nonisolated static func debug(_ message: @autoclosure () -> String) {
         guard isDebugEnabled else { return }
-        write(message())
+        let text = message()
+        osLogger.debug("\(text, privacy: .public)")
+        writeToStderr(text)
     }
 
     nonisolated static func error(_ message: @autoclosure () -> String) {
-        write(message())
+        let text = message()
+        osLogger.error("\(text, privacy: .public)")
+        writeToStderr(text)
     }
 
-    nonisolated private static func write(_ message: String) {
+    nonisolated private static func writeToStderr(_ message: String) {
         fputs("[AutoTranslator] \(message)\n", stderr)
     }
 

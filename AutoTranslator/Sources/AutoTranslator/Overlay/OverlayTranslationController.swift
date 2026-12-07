@@ -195,8 +195,15 @@ final class OverlayTranslationController: NSObject {
         viewModel.phase = .noText
     }
 
-    func finishFailed(_ message: String) {
-        viewModel.phase = .failed(message)
+    /// 返回按块顺序拼接的已有译文（若尚未有译文则返回 nil）。
+    var joinedTranslatedText: String? {
+        let parts = viewModel.blocks.compactMap { block -> String? in
+            guard block.state == .translated, let text = block.layout?.text, !text.isEmpty else {
+                return nil
+            }
+            return text
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
     }
 
     func close() {
@@ -263,13 +270,14 @@ final class OverlayTranslationController: NSObject {
         }
     }
 
-    // MARK: - Esc 关闭（与 FloatingWindow 同约定：鼠标在窗口内时生效）
+    // MARK: - Esc 关闭（与 FloatingWindow 同约定：窗口为 key 或鼠标在窗口内时生效）
 
     private func installKeyMonitorsIfNeeded() {
         guard localKeyMonitor == nil, globalKeyMonitor == nil else { return }
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.keyCode == 53 else { return event }
-            if self.panel.isVisible, NSPointInRect(NSEvent.mouseLocation, self.panel.frame) {
+            let isHovered = NSPointInRect(NSEvent.mouseLocation, self.panel.frame)
+            if self.panel.isVisible, (self.panel.isKeyWindow || isHovered) {
                 self.close()
                 return nil
             }
@@ -277,7 +285,8 @@ final class OverlayTranslationController: NSObject {
         }
         globalKeyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, event.keyCode == 53 else { return }
-            if self.panel.isVisible, NSPointInRect(NSEvent.mouseLocation, self.panel.frame) {
+            let isHovered = NSPointInRect(NSEvent.mouseLocation, self.panel.frame)
+            if self.panel.isVisible, (self.panel.isKeyWindow || isHovered) {
                 self.close()
             }
         }

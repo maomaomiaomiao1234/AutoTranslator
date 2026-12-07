@@ -8,19 +8,19 @@ AutoTranslator 是一款常驻 macOS 菜单栏的划词翻译工具。在任意�
 
 ## 功能
 
-- **划词翻译**：鼠标选中文字后自动弹出翻译浮窗。优先通过 Accessibility API 获取选区，失败时临时模拟 `⌘C`，并在读取后恢复原剪贴板内容（剪贴板回退可在偏好设置中关闭）。
-- **手动输入**：从菜单栏打开「翻译输入…」，直接输入或修改原文后提交翻译。
-- **截图翻译**：框选屏幕区域，使用 Vision OCR 识别文字并翻译。OCR 在独立子进程中执行，降低主进程的内存压力。
+- **划词翻译与防误触**：鼠标选中文字后自动弹出翻译浮窗，支持切换触发方式（自动划词 / 按住 `⌥` / 按住 `⌘` / 仅快捷键触发）以及自定义忽略应用列表（菜单栏可一键忽略当前应用）。优先通过 Accessibility API 获取选区，失败时临时模拟 `⌘C` 并在读取后恢复原剪贴板内容（剪贴板回退可在偏好设置中关闭）。
+- **手动输入**：从菜单栏或全局快捷键 `⌃⌥I` 打开「翻译输入…」，直接输入或修改原文后提交翻译。
+- **截图翻译与贴图翻译**：支持普通截图 OCR（`⌃⌥S`）与原位贴图翻译（`⌃⌥O`），OCR 在独立子进程中执行，降低主进程的内存压力。
 - **单词词典**：选中单个单词时优先查询 macOS 系统词典；未命中时由当前后端生成简明释义。
-- **三种翻译后端**：支持 OpenAI 兼容的大模型接口、Google 翻译，以及 macOS 15+ 的 Apple 系统翻译。
+- **三种翻译后端**：支持 OpenAI 兼容的大模型接口（内置常用服务商预设与连接测试）、Google 翻译，以及 macOS 15+ 的 Apple 系统翻译。
 - **流式输出**：大模型后端支持流式返回，浮窗随内容自动调整高度。
-- **语音朗读**：通过 DashScope CosyVoice 朗读原文，可配置单词释义完成后自动播放。
-- **翻译历史**：本地保存结果，支持搜索、收藏、复制、删除与导入。导出提供范围（全部/仅收藏）与格式选择：Markdown、HTML、排版分页的 PDF（含页码），以及可再次导入的 JSON。
-- **结果缓存**：使用 LRU 缓存复用相同文本、语言和后端的翻译结果。
-- **浮窗定制**：支持固定窗口、切换语言、交换翻译方向、复制内容、重新翻译、标准/极简模式，以及跟随系统/浅色/深色主题。
-- **快捷控制**：使用全局快捷键 `⌃⌥E` 暂停或恢复划词监听。
+- **语音朗读**：支持朗读原文与译文，点击播报中的按钮可随时停止。配置 DeepSeek TTS Key 时使用流式人声（`Stella` / `Tide`）；未配置 Key 时默认自动回退到 macOS 本地离线语音（`AVSpeechSynthesizer`），可配置单词释义完成后自动播放。
+- **翻译历史**：本地保存结果，支持搜索、收藏、朗读、浮窗重译、复制、删除、隐私开关（暂停自动记录 / 一键清空全部）与后台异步导入导出（Markdown、HTML、分页 PDF、JSON）。
+- **结果缓存**：使用 O(1) LRU 缓存复用相同文本、语言和后端的翻译结果；点击刷新按钮可强制绕过缓存重新生成。
+- **浮窗定制**：支持固定窗口、切换语言、交换翻译方向、复制内容、重新翻译、标准/极简模式、开机自启动以及跟随系统/浅色/深色主题。
+- **全局快捷键**：`⌃⌥E` 暂停/恢复划词监听、`⌃⌥T` 翻译当前选中文本、`⌃⌥I` 手动输入、`⌃⌥S` 截图翻译、`⌃⌥O` 贴图翻译（可在偏好设置中统一开关）。
 
-当前支持自动检测源语言，以及中文简体、英语、日语、韩语、法语、德语和俄语。目标语言不包含「自动检测」。
+当前支持自动检测源语言，以及中文简体、中文繁体、英语、日语、韩语、法语、德语、西班牙语、葡萄牙语、俄语和阿拉伯语。目标语言不包含「自动检测」。
 
 ## 翻译后端
 
@@ -39,7 +39,7 @@ AutoTranslator 是一款常驻 macOS 菜单栏的划词翻译工具。在任意�
 - macOS 13.0 或更高版本
 - 完整安装的 Xcode，且包含 macOS 15 或更高版本 SDK（当前工作区已使用 Xcode 27 beta 验证）
 - 使用大模型后端时，需要兼容 OpenAI Chat Completions API 的服务
-- 使用语音朗读时，需要 DashScope CosyVoice API Key
+- 使用语音朗读时，需要在「偏好设置 > 语音」中填写 DeepSeek API Key（`TTS_API_KEY`）
 
 ## 构建与运行
 
@@ -51,13 +51,13 @@ open AutoTranslator.xcodeproj
 
 选择 `AutoTranslator` scheme 后按 `⌘R` 运行。若签名失败，请在 Target 的 **Signing & Capabilities** 中选择自己的开发团队，或清空仓库作者的 Team 设置。
 
-### 生成本地应用
+### 生成并安装本地应用
 
-仓库提供了本地构建脚本。它会执行 Release 构建、对产物进行 ad-hoc 签名，并输出到 `dist/AutoTranslator-local.app`：
+仓库提供了本地构建脚本。它会执行 Release 构建、对产物进行 ad-hoc 签名、安装到 `/Applications/AutoTranslator.app`，并自动清理临时构建产物与旧副本（确保系统里只保留这一份应用）：
 
 ```bash
 sh scripts/build-local.sh
-open dist/AutoTranslator-local.app
+open /Applications/AutoTranslator.app
 ```
 
 脚本优先使用 `/Applications/Xcode-beta.app`，其次使用 `/Applications/Xcode.app`。也可以显式指定 Xcode：
@@ -138,17 +138,21 @@ API Key 不会以明文写入该文件，而是合并保存在 macOS Keychain �
 | `DASHSCOPE_API_KEY` | DashScope Key，也可作为大模型和 TTS 的候选 | 无 |
 | `LLM_MODEL` | OpenAI 兼容接口使用的模型 | `deepseek-v4-flash` |
 | `LLM_BASE_URL` | API 根地址，填写到 `/v1` | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
-| `TTS_API_KEY` | CosyVoice Key；留空时依次尝试复用 DashScope、大模型 Key | 无 |
+| `TTS_API_KEY` | DeepSeek TTS API Key，留空时默认回退系统离线语音 | 无 |
+| `TTS_SYSTEM_FALLBACK` | `0`、`false`、`no` 或 `off` 时关闭系统离线语音兜底 | 开启 |
 | `TTS_AUTO_PLAY` | `1`、`true`、`yes` 或 `on` 时自动朗读单词 | 关闭 |
-| `TTS_MODEL` | 语音模型 | `cosyvoice-v3-flash` |
-| `TTS_VOICE` | 语音音色 | `longanyang` |
-| `TTS_BASE_URL` | DashScope SpeechSynthesizer Endpoint | 内置 Endpoint |
+| `TTS_VOICE` | 语音人声（`stella` 女声 / `tide` 男声） | `stella` |
+| `TTS_BASE_URL` | DeepSeek TTS 接口地址 | `https://api.deepseek.com/v1/tools/tts` |
+| `SELECTION_TRIGGER_MODE` | 划词触发方式：`auto`、`optionKey`、`commandKey`、`hotkeyOnly` | `auto` |
+| `IGNORED_BUNDLE_IDS` | 忽略划词的应用 Bundle ID 列表（逗号分隔） | 无 |
+| `GLOBAL_HOTKEYS_ENABLED` | `0`、`false`、`no` 或 `off` 时关闭全局快捷键 | 开启 |
+| `HISTORY_AUTO_SAVE` | `0`、`false`、`no` 或 `off` 时停止自动保存历史 | 开启 |
 | `SRC_LANG` | 源语言代码 | `auto` |
 | `DEST_LANG` | 目标语言代码 | `zh-CN` |
 | `THEME` | `system`、`light` 或 `dark` | `system` |
 | `FLOATING_WINDOW_MODE` | `standard` 或 `minimal` | `standard` |
 
-如果要为官方 DeepSeek 或其他兼容服务配置后端，请同时修改 `LLM_BASE_URL`、`LLM_MODEL` 和对应 API Key；应用会在 Base URL 后拼接 `/chat/completions`。被 TTS 复用的 Key 仍需具备 DashScope CosyVoice 的访问权限。
+如果要为官方 DeepSeek 或其他兼容服务配置翻译后端，请同时修改 `LLM_BASE_URL`、`LLM_MODEL` 和对应 API Key；应用会在 Base URL 后拼接 `/chat/completions`。语音朗读独立读取 `TTS_API_KEY`，可在偏好设置的「语音」页中直接添加 Key 并选择人声。
 
 ## 项目结构
 
@@ -161,7 +165,7 @@ AutoTranslator/
 │   ├── TextSelector.swift               Accessibility 取词与剪贴板回退
 │   ├── ScreenCaptureService.swift       交互式区域截图
 │   ├── OCRService.swift                 Vision OCR 与子进程调用
-│   ├── SpeechService.swift              CosyVoice 合成、播放与音频缓存
+│   ├── SpeechService.swift              DeepSeek TTS 流式合成、播放与音频缓存
 │   ├── TranslationHistoryStore.swift    历史分页状态、迁移和导入导出
 │   ├── HistoryDatabase.swift            SQLite 历史持久化与分页查询
 │   ├── Translators/                     LLM、Google 与 Apple 翻译后端

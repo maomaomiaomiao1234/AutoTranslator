@@ -178,8 +178,7 @@ final class OCRService {
     private nonisolated static func structuredLines(from observations: [VNRecognizedTextObservation],
                                                     imageWidth: Int,
                                                     imageHeight: Int) -> [OCRLine] {
-        observations
-            .sorted(by: readingOrder)
+        sortObservationsInReadingOrder(observations)
             .compactMap { observation -> OCRLine? in
                 let text = observation.topCandidates(1).first?.string
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -364,8 +363,7 @@ final class OCRService {
 
     private nonisolated static func recognitionResult(from request: VNRecognizeTextRequest) -> RecognitionResult {
         let observations = request.results ?? []
-        let lines = observations
-            .sorted(by: readingOrder)
+        let lines = sortObservationsInReadingOrder(observations)
             .compactMap { observation -> String? in
                 let text = observation.topCandidates(1).first?.string
                     .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -385,33 +383,50 @@ final class OCRService {
         let observationCount: Int
     }
 
-    private nonisolated static func readingOrder(_ lhs: VNRecognizedTextObservation,
-                                                 _ rhs: VNRecognizedTextObservation) -> Bool {
-        let yDelta = abs(lhs.boundingBox.midY - rhs.boundingBox.midY)
-        if yDelta > 0.025 {
-            return lhs.boundingBox.midY > rhs.boundingBox.midY
+    /// 两阶段视觉行阅读排序：避免带容差的排序比较器违背严格弱序（传递性）。
+    private nonisolated static func sortObservationsInReadingOrder(
+        _ observations: [VNRecognizedTextObservation]
+    ) -> [VNRecognizedTextObservation] {
+        guard observations.count > 1 else { return observations }
+        // Vision 归一化坐标为左下原点：midY 越大越靠上。
+        let byY = observations.sorted { lhs, rhs in
+            if lhs.boundingBox.midY != rhs.boundingBox.midY {
+                return lhs.boundingBox.midY > rhs.boundingBox.midY
+            }
+            return lhs.boundingBox.minX < rhs.boundingBox.minX
         }
-        return lhs.boundingBox.minX < rhs.boundingBox.minX
+        var rows: [[VNRecognizedTextObservation]] = []
+        for obs in byY {
+            if var lastRow = rows.last,
+               let anchor = lastRow.first,
+               abs(obs.boundingBox.midY - anchor.boundingBox.midY) <= 0.025 {
+                lastRow.append(obs)
+                rows[rows.count - 1] = lastRow
+            } else {
+                rows.append([obs])
+            }
+        }
+        return rows.flatMap { row in
+            row.sorted { lhs, rhs in
+                if lhs.boundingBox.minX != rhs.boundingBox.minX {
+                    return lhs.boundingBox.minX < rhs.boundingBox.minX
+                }
+                return lhs.boundingBox.midY > rhs.boundingBox.midY
+            }
+        }
     }
 
+    /// 首轮合并源语言与常用识别语种一次识别；空结果时再以系统默认语种兜底一轮，
+    /// 避免空图时串行执行 4~8 轮高开销 `.accurate` 识别。
     private nonisolated static func recognitionLanguageAttempts(for sourceLanguage: String) -> [[String]] {
-        var attempts: [[String]] = []
-
+        var primary: [String] = []
         if let language = visionLanguageCode(for: sourceLanguage) {
-            attempts.append([language])
+            primary.append(language)
         }
-
-        attempts.append(["zh-Hans", "zh-Hant", "en-US"])
-        attempts.append(["en-US"])
-        attempts.append([])
-
-        var seen = Set<String>()
-        return attempts.filter { languages in
-            let key = languages.joined(separator: "|")
-            guard !seen.contains(key) else { return false }
-            seen.insert(key)
-            return true
+        for fallback in ["zh-Hans", "zh-Hant", "en-US"] where !primary.contains(fallback) {
+            primary.append(fallback)
         }
+        return [primary, []]
     }
 
     private nonisolated static func supportedLanguages(from candidates: [String],
@@ -426,12 +441,16 @@ final class OCRService {
     private nonisolated static func visionLanguageCode(for languageCode: String) -> String? {
         switch languageCode {
         case "zh-CN": return "zh-Hans"
+        case "zh-TW": return "zh-Hant"
         case "en": return "en-US"
         case "ja": return "ja-JP"
         case "ko": return "ko-KR"
         case "fr": return "fr-FR"
         case "de": return "de-DE"
+        case "es": return "es-ES"
+        case "pt": return "pt-BR"
         case "ru": return "ru-RU"
+        case "ar": return "ar-SA"
         default: return nil
         }
     }

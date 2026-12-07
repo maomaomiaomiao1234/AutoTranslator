@@ -184,6 +184,7 @@ protocol FloatingWindowDelegate: AnyObject {
     func toggleTranslator()
     func selectTranslatorBackend(_ backend: String)
     func speakCurrentSource()
+    func speakCurrentDestination()
     func screenshotTranslation()
     func overlayTranslation()
     func retranslateCurrent()
@@ -218,6 +219,7 @@ final class FloatingWindow: NSObject {
     private var isSourceResizeInteractionActive = false
     private var currentState: TranslationState = .idle
     private var minimalAnchorPoint: NSPoint?
+    private var hasDraggedMinimalWindow = false
     private var dismissedMinimalSourceText: String?
     /// 渐隐动画的代数。show()/hideImmediately() 都会自增，使在途 hide() 动画的
     /// completion 过期作废——否则连续查词时，上一次隐藏的 completion 会把刚刚
@@ -382,8 +384,10 @@ final class FloatingWindow: NSObject {
         layoutWindow()
         if mode == .minimal {
             minimalAnchorPoint = NSEvent.mouseLocation
+            hasDraggedMinimalWindow = false
         } else {
             minimalAnchorPoint = nil
+            hasDraggedMinimalWindow = false
             dismissedMinimalSourceText = nil
         }
 
@@ -463,6 +467,9 @@ final class FloatingWindow: NSObject {
         if isMinimalWindowMode, destText == nil || isNewSourceText || minimalAnchorPoint == nil {
             dismissedMinimalSourceText = nil
             minimalAnchorPoint = NSEvent.mouseLocation
+            if !wasVisible {
+                hasDraggedMinimalWindow = false
+            }
         }
 
         if isNewSourceText, !isSourceResizeInteractionActive {
@@ -507,7 +514,15 @@ final class FloatingWindow: NSObject {
         if isMinimalWindowMode {
             let point = minimalAnchorPoint ?? NSEvent.mouseLocation
             minimalAnchorPoint = point
-            let targetFrame = minimalWindowFrame(near: point, width: newWidth, height: newHeight)
+            let targetFrame: NSRect
+            if wasVisible, hasDraggedMinimalWindow {
+                let frame = window.frame
+                targetFrame = clampedStandardFrame(
+                    NSRect(x: frame.origin.x, y: frame.maxY - newHeight, width: newWidth, height: newHeight)
+                )
+            } else {
+                targetFrame = minimalWindowFrame(near: point, width: newWidth, height: newHeight)
+            }
             if wasVisible {
                 window.setFrame(targetFrame, display: true)
                 window.level = .floating
@@ -580,9 +595,18 @@ final class FloatingWindow: NSObject {
         setTranslationState(.error)
     }
 
-    func setSpeechState(_ state: SpeechPlaybackState) {
-        guard viewModel.speechState != state else { return }
-        viewModel.speechState = state
+    func setSpeechState(_ state: SpeechPlaybackState, target: SpeechTarget? = nil) {
+        let resolvedTarget: SpeechTarget? = (state == .idle) ? nil : (target ?? viewModel.activeSpeechTarget ?? .source)
+        if viewModel.speechState != state {
+            viewModel.speechState = state
+        }
+        if viewModel.activeSpeechTarget != resolvedTarget {
+            viewModel.activeSpeechTarget = resolvedTarget
+        }
+    }
+
+    var currentCopyableDestText: String {
+        viewModel.copyableDestText
     }
 
     func setHistoryFavorite(_ isFavorite: Bool, available: Bool) {
@@ -701,7 +725,7 @@ final class FloatingWindow: NSObject {
         let newHeight = rootView.frame.height
         guard abs(frame.width - newWidth) > 0.5 || abs(frame.height - newHeight) > 0.5 else { return }
         suppressAutoPin = true
-        if isMinimalWindowMode, let point = minimalAnchorPoint {
+        if isMinimalWindowMode, !hasDraggedMinimalWindow, let point = minimalAnchorPoint {
             window.setFrame(
                 minimalWindowFrame(near: point, width: newWidth, height: newHeight),
                 display: true
@@ -725,8 +749,10 @@ final class FloatingWindow: NSObject {
         if isMinimalWindowMode {
             dismissedMinimalSourceText = currentSourceText
             minimalAnchorPoint = nil
+            hasDraggedMinimalWindow = false
         } else if window.isVisible, !isPinned {
             savedOrigin = window.frame.origin
+            hasManualHeight = false
         }
 
         hideGeneration += 1
@@ -750,8 +776,10 @@ final class FloatingWindow: NSObject {
         if isMinimalWindowMode {
             dismissedMinimalSourceText = currentSourceText
             minimalAnchorPoint = nil
+            hasDraggedMinimalWindow = false
         } else if window.isVisible, !isPinned {
             savedOrigin = window.frame.origin
+            hasManualHeight = false
         }
         // 同步隐藏已完成全部收尾；作废可能在途的 hide() 渐隐 completion。
         hideGeneration += 1
@@ -794,6 +822,32 @@ final class FloatingWindow: NSObject {
 
     private func handleSpeakSource() {
         delegate?.speakCurrentSource()
+    }
+
+    private func handleSpeakDest() {
+        delegate?.speakCurrentDestination()
+    }
+
+    private func handleStopSpeech() {
+        delegate?.stopSpeech()
+    }
+
+    private func handleResetManualHeight() {
+        guard hasManualHeight, !isMinimalWindowMode else { return }
+        hasManualHeight = false
+        let frame = window.frame
+        let targetHeight = desiredAutomaticWindowHeight(for: frame.width)
+        layoutWindow(forcedHeight: targetHeight)
+        guard window.isVisible else { return }
+        suppressAutoPin = true
+        window.setFrame(
+            clampedStandardFrame(
+                NSRect(x: frame.origin.x, y: frame.maxY - targetHeight, width: frame.width, height: targetHeight)
+            ),
+            display: true
+        )
+        suppressAutoPin = false
+        window.invalidateShadow()
     }
 
     private func handleScreenshotTranslation() {
@@ -865,6 +919,10 @@ final class FloatingWindow: NSObject {
 
     @objc private func windowDidMove(_ notification: Notification) {
         guard !suppressAutoPin else { return }
+        if isMinimalWindowMode {
+            hasDraggedMinimalWindow = true
+            return
+        }
         autoPin()
     }
 
@@ -953,7 +1011,9 @@ final class FloatingWindow: NSObject {
     }
 
     private func destinationMeasurementText(for text: String) -> String {
+        // 词典流式输出尚未完成时跳过格式化解析，避免中间态频繁触发正则切分与污染 LRU 缓存。
         guard currentPresentation.isDictionary,
+              currentState == .done,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               text != "正在翻译..." else {
             return text
@@ -1042,7 +1102,7 @@ final class FloatingWindow: NSObject {
         let newWidth = rootView.frame.width
         let newHeight = rootView.frame.height
         suppressAutoPin = true
-        if isMinimalWindowMode, let point = minimalAnchorPoint {
+        if isMinimalWindowMode, !hasDraggedMinimalWindow, let point = minimalAnchorPoint {
             window.setFrame(
                 minimalWindowFrame(near: point, width: newWidth, height: newHeight),
                 display: true
@@ -1202,6 +1262,9 @@ final class FloatingWindow: NSObject {
         viewModel.onCopySource = { [weak self] in self?.handleCopySource() }
         viewModel.onCopyDest = { [weak self] in self?.handleCopyDest() }
         viewModel.onSpeakSource = { [weak self] in self?.handleSpeakSource() }
+        viewModel.onSpeakDest = { [weak self] in self?.handleSpeakDest() }
+        viewModel.onStopSpeech = { [weak self] in self?.handleStopSpeech() }
+        viewModel.onResetManualHeight = { [weak self] in self?.handleResetManualHeight() }
         viewModel.onToggleBackend = { [weak self] in self?.handleBackendToggle() }
         viewModel.onSelectBackend = { [weak self] backend in self?.handleSelectBackend(backend) }
         viewModel.onScreenshotTranslation = { [weak self] in self?.handleScreenshotTranslation() }

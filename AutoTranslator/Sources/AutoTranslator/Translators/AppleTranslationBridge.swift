@@ -256,12 +256,16 @@ final class AppleTranslationBridge {
     static func localeLanguage(for code: String) -> Locale.Language? {
         switch code {
         case "zh-CN": return Locale.Language(identifier: "zh-Hans")
+        case "zh-TW": return Locale.Language(identifier: "zh-Hant")
         case "en": return Locale.Language(identifier: "en")
         case "ja": return Locale.Language(identifier: "ja")
         case "ko": return Locale.Language(identifier: "ko")
         case "fr": return Locale.Language(identifier: "fr")
         case "de": return Locale.Language(identifier: "de")
+        case "es": return Locale.Language(identifier: "es")
+        case "pt": return Locale.Language(identifier: "pt")
         case "ru": return Locale.Language(identifier: "ru")
+        case "ar": return Locale.Language(identifier: "ar")
         case "auto": return nil
         default: return Locale.Language(identifier: code)
         }

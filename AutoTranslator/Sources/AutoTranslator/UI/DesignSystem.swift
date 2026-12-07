@@ -86,10 +86,6 @@ private func appearanceIsDark(_ appearance: NSAppearance) -> Bool {
     appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
 }
 
-var isDarkMode: Bool {
-    appearanceIsDark(NSApp.effectiveAppearance)
-}
-
 // MARK: - Color Helpers
 
 func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0) -> NSColor {
